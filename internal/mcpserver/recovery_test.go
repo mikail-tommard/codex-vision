@@ -20,6 +20,23 @@ type focusDesktop struct {
 	activeCalls atomic.Int32
 }
 
+func TestRecoverySwitchingTargetStartsNewFailureCount(t *testing.T) {
+	var guard recoveryGuard
+	guard.failure("terminal", "no visible foreground window")
+	guard.failure("chrome", "did not confirm requested foreground window")
+	if got := guard.status(); got.Required || got.Failures != 1 || got.WindowID != "chrome" {
+		t.Fatalf("unexpected state after switching windows: %+v", got)
+	}
+	guard.failure("chrome", "no visible foreground window")
+	if got := guard.status(); !got.Required || got.WindowID != "chrome" {
+		t.Fatalf("repeated failure should block on chrome: %+v", got)
+	}
+	guard.confirm("chrome")
+	if got := guard.status(); got.Required || got.Failures != 0 {
+		t.Fatalf("confirming chrome should clear recovery: %+v", got)
+	}
+}
+
 func (d *focusDesktop) Active(ctx context.Context) (platform.Window, error) {
 	d.activeCalls.Add(1)
 	if d.broken.Load() {

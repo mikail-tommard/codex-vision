@@ -47,9 +47,9 @@ func (g *recoveryGuard) failure(target, message string) {
 	if g.blocked {
 		return
 	}
-	if time.Since(g.last) > 30*time.Second {
+	if time.Since(g.last) > 30*time.Second || (g.target != "" && target != "" && g.target != target) {
 		g.failures = 0
-		g.target = ""
+		g.target = target
 	}
 	if g.target == "" {
 		g.target = target
