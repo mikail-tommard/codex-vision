@@ -18,6 +18,10 @@ import (
 const serverVersion = "0.14.4"
 
 type Service struct {
+	// ForegroundCapture is enabled before connection by the local panel only.
+	// Each explicit observe starts a new capture confined to the visible window.
+	ForegroundCapture bool
+
 	views       agentViews
 	metrics     usageMetrics
 	performance stageMetrics
@@ -41,6 +45,7 @@ type Service struct {
 	inputs      chan struct{}
 	reads       chan struct{}
 	mu          sync.Mutex
+	panelStream *LiveStream
 	recent      []time.Time
 	total       int
 }
@@ -103,6 +108,10 @@ func (s *Service) Run(ctx context.Context, server *mcp.Server) error {
 
 func (s *Service) Close() {
 	s.Session.Stop()
+	s.mu.Lock()
+	stream := s.panelStream
+	s.mu.Unlock()
+	stream.Close()
 	s.Cast.Close()
 	if d, ok := s.Desktop.(platform.ConsentedScreenshot); ok {
 		d.StopCapture()

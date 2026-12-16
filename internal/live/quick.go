@@ -1,0 +1,124 @@
+package live
+
+import (
+	"context"
+	"strings"
+	"unicode"
+
+	"example.com/codex-vision/internal/mcpserver"
+	"example.com/codex-vision/internal/platform"
+)
+
+type shortcut struct{ kind, label string }
+
+// Keep the grammar deliberately small. A question, negation, compound request
+// or free-form text is never interpreted as an instant pointer/key command.
+func parseShortcut(text string, assist, review bool) shortcut {
+	if strings.ContainsAny(text, "\r\n\t") || len(text) > 400 {
+		return shortcut{}
+	}
+	words := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(text), "."))
+	lower := strings.ToLower(words)
+	switch lower {
+	case "покажи центр окна", "покажи центра окна", "покажи центр этого окна", "покажи середину окна", "show window center", "show the center of the window":
+		return shortcut{kind: "center"}
+	}
+	if assist {
+		switch lower {
+		case "прокрути вверх", "пролистай вверх", "scroll up":
+			return shortcut{kind: "up"}
+		case "прокрути вниз", "пролистай вниз", "scroll down":
+			return shortcut{kind: "down"}
+		case "на страницу вниз", "страницу вниз", "page down":
+			return shortcut{kind: "PAGEDOWN"}
+		case "на страницу вверх", "страницу вверх", "page up":
+			return shortcut{kind: "PAGEUP"}
+		case "нажми таб", "press tab":
+			return shortcut{kind: "TAB"}
+		}
+	}
+	for _, p := range []struct{ prefix, kind string }{
+		{"покажи надпись ", "text"}, {"найди надпись ", "text"}, {"find text ", "text"}, {"show text ", "text"},
+		{"покажи папку ", "folder"}, {"где папка ", "folder"},
+		{"покажи кнопку ", "hint"}, {"где кнопка ", "hint"}, {"show button ", "hint"}, {"show the button ", "hint"},
+		{"наведи курсор на кнопку ", "point"}, {"наведи на кнопку ", "point"}, {"point to button ", "point"},
+		{"нажми кнопку ", "click"}, {"click button ", "click"},
+	} {
+		if !strings.HasPrefix(lower, p.prefix) || (p.kind != "hint" && p.kind != "text" && p.kind != "folder" && !assist) {
+			continue
+		}
+		// Normalized label for lookup only. The actual native label, identity and
+		// document context from the provider are retained for input authorization.
+		label := strings.TrimSpace(strings.TrimPrefix(lower, p.prefix))
+		if p.kind == "hint" || p.kind == "folder" {
+			label = strings.TrimSuffix(label, "?")
+		}
+		if len(label) > 1 && strings.HasPrefix(label, "\"") && strings.HasSuffix(label, "\"") {
+			label = label[1 : len(label)-1]
+		}
+		if strings.HasPrefix(label, "«") && strings.HasSuffix(label, "»") {
+			label = strings.TrimSuffix(strings.TrimPrefix(label, "«"), "»")
+		}
+		if label == "" || len([]rune(label)) > 64 || strings.ContainsAny(label, "?!.:;,&\"«»") || strings.Contains(label, " и ") || strings.Contains(label, " and ") ||
+			strings.IndexFunc(label, unicode.IsControl) >= 0 {
+			return shortcut{}
+		}
+		// The offline Russian model splits the spoken English name "docs".
+		// Restrict this correction to a complete, read-only search phrase.
+		if p.kind == "folder" || p.kind == "text" {
+			switch label {
+			case "докс", "док с", "дог с":
+				return shortcut{"text", "docs"}
+			}
+		}
+		if p.kind == "folder" {
+			if strings.ContainsAny(label, "/\\") || len(strings.Fields(label)) != 1 {
+				return shortcut{}
+			}
+			return shortcut{"text", label}
+		}
+		// General button clicks require local review. With per-action prompts
+		// disabled, accelerate only explicit playback/zoom controls. Let the model
+		// reason about contextual or consequential commands instead.
+		if p.kind == "click" && !review {
+			switch label {
+			case "пауза", "воспроизвести", "приблизить", "отдалить", "pause", "play", "zoom in", "zoom out":
+			default:
+				return shortcut{}
+			}
+		}
+		return shortcut{p.kind, label}
+	}
+	return shortcut{}
+}
+
+func (d *Desktop) quick(ctx context.Context, q shortcut, speed string) toolReply {
+	return d.quickOn(ctx, q, speed, nil)
+}
+
+func (d *Desktop) quickOn(ctx context.Context, q shortcut, speed string, stream *mcpserver.LiveStream) toolReply {
+	var r platform.Rect
+	var err error
+	if q.kind == "text" && stream != nil {
+		r, err = stream.LocateText(ctx, q.label)
+	} else {
+		r, err = d.svc.LiveShortcut(ctx, q.kind, q.label, speed)
+	}
+	if err != nil {
+		if q.kind == "text" {
+			return message(false, "Не нашёл единственное совпадение. Проверьте надпись, доступ к экрану и настройку images.")
+		}
+		if q.kind == "hint" || q.kind == "center" {
+			return message(false, "Не удалось подтвердить окно или однозначно определить кнопку.")
+		}
+		return message(false, "Действие не подтверждено. Проверьте активное окно и разрешения. Повтора не будет.")
+	}
+	out := message(true, "")
+	switch q.kind {
+	case "center":
+		out.Marks = []mark{{Kind: "pointer", X: r.X + r.Width/2, Y: r.Y + r.Height/2}}
+	case "hint", "text":
+		out.Marks = []mark{{Kind: "box", X: r.X, Y: r.Y, Width: r.Width, Height: r.Height}}
+	}
+	return out
+}

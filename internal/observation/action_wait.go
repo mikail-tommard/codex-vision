@@ -20,14 +20,37 @@ type sampledState struct {
 	serial      uint64
 	epoch       uint64
 	generation  uint64
+	detail      image.Rectangle // stable change within this sample, in capture units
 }
 type ActionWaitOptions struct {
 	Settle, Wait         time.Duration
+	Interactive          bool // local fast panel only, never an MCP argument
+	FocusDetail          bool
 	Ready                func(context.Context) (bool, error)
 	SingleChange         bool
 	SuppressTimeoutImage bool
 	MetadataOnReady      bool // Only a successful native predicate may replace the image.
 }
+
+// Wake the existing sampler at the two input boundaries. Never start a
+// second capture, reuse a pre-action sample or lower the stability threshold.
+func (m *Manager) requestSample(generation, epoch uint64, afterInput bool) {
+	m.mu.Lock()
+	if m.generation != generation || m.focusEpoch != epoch || m.status.State != "running" {
+		m.mu.Unlock()
+		return
+	}
+	m.immediateSample = true
+	if afterInput {
+		m.verifyUntil = time.Now().Add(450 * time.Millisecond)
+	}
+	m.mu.Unlock()
+	select {
+	case m.wake <- struct{}{}:
+	default:
+	}
+}
+
 type InteractionTimings struct {
 	BaselineMS int64 `json:"baseline_ms"`
 	InputMS    int64 `json:"input_ms"`
@@ -69,7 +92,7 @@ func (m *Manager) sample(ctx context.Context, id string, epoch, after uint64) (s
 			return sampledState{}, fmt.Errorf("observation %s; do not repeat the action", state)
 		}
 		if m.preview != nil && len(m.preview.Data) > 0 && len(m.sampleSig.rgb) > 0 && m.previewSequence > after {
-			out := sampledState{m.preview, m.sampleSig, m.markerSig, m.previewSequence, epoch, m.generation}
+			out := sampledState{frame: m.preview, sig: m.sampleSig, marker: m.markerSig, serial: m.previewSequence, epoch: epoch, generation: m.generation}
 			m.mu.Unlock()
 			return out, nil
 		}
@@ -100,9 +123,13 @@ func (m *Manager) deliverSample(ctx context.Context, id string, s sampledState) 
 		return status, nil, fmt.Errorf("observation changed before delivery")
 	}
 	plan := focusedDelivery(s.frame, m.opts)
+	var source image.Image
+	if !s.detail.Empty() && m.preview == s.frame && m.previewSequence == s.serial {
+		source = m.actionSource
+	}
 	m.delivering = true
 	m.mu.Unlock()
-	frame, err := plan.render(ctx)
+	frame, err := plan.renderAction(ctx, source, s.detail)
 	if err == nil {
 		err = m.check()
 	}
@@ -124,7 +151,9 @@ func (m *Manager) deliverSample(ctx context.Context, id string, s sampledState) 
 		copyFrame.Diagnostics.Delivery = "action_result"
 		copyFrame.Diagnostics.Image = "action_context"
 	}
-	copyFrame.Kind = "full"
+	if copyFrame.Kind != "detail" {
+		copyFrame.Kind = "full"
+	}
 	copyFrame.BaseSequence = 0
 	// The model has now seen this exact raw sample, including changes that may
 	// precede the background persistence threshold. Acknowledge it so next does
@@ -151,7 +180,9 @@ func (m *Manager) deliverSample(ctx context.Context, id string, s sampledState) 
 	m.deliveredSequence = max(m.deliveredSequence, copyFrame.Sequence)
 	m.status.ImagesReturned++
 	m.lastDelivery = time.Now()
-	m.lastFull = time.Now()
+	if copyFrame.Kind != "detail" {
+		m.lastFull = time.Now()
+	}
 	// Clear accumulated deltas only through the delivered sample; newer data must
 	// still be eligible for an ordinary observation_next call.
 	if m.latest != nil && m.latest.Sequence <= frame.Sequence {
@@ -212,10 +243,19 @@ func (m *Manager) ActAndWait(ctx context.Context, id string, o ActionWaitOptions
 		m.mu.Lock()
 		if m.generation == generation {
 			m.waiters--
+			if m.waiters == 0 {
+				m.actionSource = nil
+				m.immediateSample = false
+				m.verifyUntil = time.Time{}
+			}
 		}
 		m.mu.Unlock()
 	}()
-	m.Touch()
+	if o.Interactive {
+		m.requestSample(generation, epoch, false)
+	} else {
+		m.Touch()
+	}
 	before, err := m.sample(ctx, id, epoch, serial)
 	if err != nil {
 		return result, m.Status(), nil, err
@@ -235,6 +275,9 @@ func (m *Manager) ActAndWait(ctx context.Context, id string, o ActionWaitOptions
 	}
 	finished := time.Now()
 	waitStarted = finished
+	if o.Interactive {
+		m.requestSample(generation, epoch, true)
+	}
 	waiting, cancel := context.WithTimeout(ctx, o.Wait)
 	defer cancel()
 	last := before
@@ -318,6 +361,11 @@ func (m *Manager) ActAndWait(ctx context.Context, id string, o ActionWaitOptions
 		return result, m.Status(), nil, nil
 	}
 	deliveryStarted = time.Now()
+	if o.Interactive && o.FocusDetail && o.SingleChange && o.Ready == nil && !result.TimedOut &&
+		result.OwnChangeObserved && before.frame.Bounds == last.frame.Bounds {
+		b := last.frame.Bounds
+		last.detail = changedRect(before.sig, last.sig, image.Rect(0, 0, b.Width, b.Height))
+	}
 	status, frame, err = m.deliverSample(ctx, id, last)
 	if err == nil && frame != nil && frame.Diagnostics != nil {
 		frame.Diagnostics.Delivery = "action_" + result.Stage

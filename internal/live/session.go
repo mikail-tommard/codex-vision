@@ -1,0 +1,813 @@
+package live
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strconv"
+	"strings"
+	"time"
+
+	"example.com/codex-vision/internal/mcpserver"
+)
+
+// Commands come exclusively from the local panel, never from tool results.
+type command struct {
+	Type          string        `json:"type"`
+	Text          string        `json:"text"`
+	Speed         string        `json:"speed"`
+	Feed          bool          `json:"feed"`
+	Quick         bool          `json:"quick"`
+	Model         string        `json:"model"`
+	Priority      bool          `json:"priority"`
+	Preview       uint64        `json:"preview_id"`
+	Scope         string        `json:"scope"`
+	Live          bool          `json:"live"`
+	Audio         *audioContext `json:"audio,omitempty"`
+	Panel         *captionState `json:"panel,omitempty"`
+	CaptionID     string        `json:"caption_id,omitempty"`
+	CaptionResult string        `json:"caption_result,omitempty"`
+}
+
+type previewResult struct {
+	id    uint64
+	marks []mark
+}
+
+type turn struct {
+	ctx                         context.Context
+	cancel                      context.CancelFunc
+	startID, id                 string
+	speed                       string
+	model                       string
+	priority                    bool
+	scope                       string
+	stream                      *mcpserver.LiveStream
+	playback                    *playback
+	panel                       *captionState
+	requestText                 string
+	snapshot                    *mcpserver.LiveSnapshot
+	samples                     int
+	started, stopping, lastFeed time.Time
+	pending, buffered           string
+	feed                        bool
+	prepareInput                bool
+	quick                       bool
+	plan                        *pendingSequence
+	sequenceTotal               int
+	holding                     bool
+	after                       uint64
+	frames                      int
+	job                         *job
+	calls                       map[string]bool
+	steer                       map[string]bool // outstanding human corrections
+}
+type job struct {
+	turn         *turn
+	id           json.RawMessage
+	cancel       context.CancelFunc
+	obsolete     bool
+	firstRequest string
+	local        bool
+	sequence     bool
+	captionID    string
+	captionAck   chan string
+}
+type completion struct {
+	job    *job
+	result toolReply
+}
+
+func (t *turn) hold(d *Desktop) {
+	if t.holding {
+		return
+	}
+	t.holding = true
+	if t.plan != nil {
+		t.plan.cancel()
+		t.plan = nil
+	}
+	if j := t.job; j != nil {
+		j.obsolete = true
+		j.cancel()
+	}
+	d.svc.Observer.Stop()
+	t.after = 0
+	t.snapshot = nil
+}
+
+type notice struct {
+	Thread    string          `json:"threadId"`
+	TurnID    string          `json:"turnId"`
+	CallID    string          `json:"callId"`
+	Namespace string          `json:"namespace"`
+	Tool      string          `json:"tool"`
+	Arguments json.RawMessage `json:"arguments"`
+	Delta     string          `json:"delta"`
+	ItemID    string          `json:"itemId"`
+	Turn      struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+		Error  *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	} `json:"turn"`
+	Item struct {
+		ID     string `json:"id"`
+		Type   string `json:"type"`
+		Text   string `json:"text"`
+		Phase  string `json:"phase"`
+		Action struct {
+			Type string `json:"type"`
+			URL  string `json:"url"`
+		} `json:"action"`
+	} `json:"item"`
+}
+
+func (t *turn) steerUser(l *link, thread, text string) error {
+	if t.id == "" {
+		if len(t.buffered)+len(text) > 32768 {
+			return errors.New("Слишком много уточнений до начала задачи")
+		}
+		t.buffered = strings.TrimSpace(t.buffered + "\n" + text)
+		return nil
+	}
+	// Only an actual user correction may interrupt in-flight generation.
+	input := t.withPanel(t.playback.take(false))
+	id, err := l.request("turn/steer", object{"threadId": thread, "expectedTurnId": t.id, "input": append(input, textInput(text))})
+	t.steer[id] = true
+	return err
+}
+func (t *turn) begin(l *link, thread, text string, frame []object) error {
+	if t.buffered != "" {
+		text += "\n" + t.buffered
+		t.buffered = ""
+	}
+	var err error
+	frame = append(frame, t.playback.take(true)...)
+	frame = t.withPanel(frame)
+	params := object{"threadId": thread, "input": append(frame, textInput(text)), "effort": "low", "serviceTierForTurn": "default"}
+	if t.model != "" {
+		params["model"] = t.model
+	}
+	if t.priority {
+		params["serviceTierForTurn"] = "priority"
+	}
+	t.startID, err = l.request("turn/start", params)
+	return err
+}
+func (t *turn) interrupt(l *link, thread string) error {
+	if t.id == "" {
+		return nil
+	}
+	_, err := l.request("turn/interrupt", object{"threadId": thread, "turnId": t.id})
+	return err
+}
+func (t *turn) accept(l *link, thread, id string) error {
+	if id == "" {
+		return errors.New("Пустой идентификатор задачи Codex")
+	}
+	if t.id != "" {
+		if t.id != id {
+			return errors.New("Задача Codex изменилась")
+		}
+		return nil
+	}
+	t.id = id
+	if !t.stopping.IsZero() {
+		return t.interrupt(l, thread)
+	}
+	if t.buffered != "" {
+		text := t.buffered
+		t.buffered = ""
+		return t.steerUser(l, thread, text)
+	}
+	return nil
+}
+func (t *turn) correctionsPending() bool {
+	return len(t.steer) != 0 || t.buffered != ""
+}
+
+func interact(ctx context.Context, l *link, thread string, d *Desktop, commands <-chan command, emit func(object)) error {
+	var active *turn
+	var stream *mcpserver.LiveStream
+	var streamStart, nextCheck time.Time
+	var currentFrame uint64
+	closeStream := func() {
+		stream.Close()
+		stream = nil
+		streamStart, nextCheck, currentFrame = time.Time{}, time.Time{}, 0
+	}
+	defer closeStream()
+	finished := make(chan completion, 2)
+	progress := make(chan sequenceProgress, 12)
+	previews := make(chan previewResult, 1)
+	var previewID uint64
+	var captionSequence uint64
+	var planSequence uint64
+	var cancelPreview context.CancelFunc
+	clearPreview := func() {
+		if cancelPreview != nil {
+			cancelPreview()
+			cancelPreview = nil
+		}
+		previewID = 0
+	}
+	defer clearPreview()
+	tick := time.NewTicker(150 * time.Millisecond)
+	defer tick.Stop()
+	cleanup := func() {
+		if active != nil {
+			active.cancel()
+			active = nil
+		}
+		d.svc.Observer.Stop()
+	}
+	defer cleanup()
+	stop := func() error {
+		if active == nil || !active.stopping.IsZero() {
+			return nil
+		}
+		active.stopping = time.Now()
+		active.cancel()
+		d.svc.Observer.Stop()
+		emit(object{"type": "stopping"})
+		if active.pending != "" {
+			cleanup()
+			emit(object{"type": "stopped"})
+			return nil
+		}
+		return active.interrupt(l, thread)
+	}
+	respond := func(id json.RawMessage, result toolReply) error { return l.send(object{"id": id, "result": result}) }
+	if d.svc.Session.ObservationError() != nil {
+		return errors.New("Локальная аварийная остановка. Проверьте stop-файл.")
+	}
+	ready := func() {
+		emit(object{"type": "ready", "mode": d.svc.Config.Mode, "confirm": d.svc.Config.ConfirmEachAction, "model": l.defaultModel, "models": l.models})
+	}
+	if l.opening == nil {
+		ready()
+	} else {
+		emit(object{"type": "local_ready", "mode": d.svc.Config.Mode, "confirm": d.svc.Config.ConfirmEachAction})
+	}
+	startModel := func() error {
+		if active == nil || active.pending == "" || active.holding || l.opening != nil {
+			return nil
+		}
+		if l.problem != nil {
+			return l.problem
+		}
+		if active.model == "" {
+			active.model = l.defaultModel
+		}
+		if priority, ok := l.models[active.model]; (!ok && active.model != l.defaultModel) || (active.priority && !priority) {
+			cleanup()
+			emit(object{"type": "error", "text": "Выбранная модель или скорость недоступна в Codex. Выберите другой вариант в меню."})
+			return nil
+		}
+		text := active.pending
+		active.pending = ""
+		if active.scope != "" && !d.svc.Config.Images {
+			cleanup()
+			emit(object{"type": "error", "text": "Изображения отключены в локальном конфиге."})
+			return nil
+		}
+		if active.scope == "" && (!active.feed || !d.svc.Config.Images) {
+			return active.begin(l, thread, text, nil)
+		}
+		run, stopCapture := context.WithTimeout(active.ctx, 5*time.Second)
+		j := &job{turn: active, cancel: stopCapture, firstRequest: text}
+		active.job = j
+		name := "desktop_observe"
+		if active.scope == "desktop" {
+			name = "desktop_overview"
+		} else if active.scope != "" {
+			name = "window_snapshot"
+		}
+		emit(object{"type": "tool", "name": name})
+		go func() {
+			var res toolReply
+			if j.turn.scope != "" {
+				res = d.initialScreen(run, j.turn)
+			} else {
+				res = d.call(run, "desktop_observe", json.RawMessage("{}"), j.turn.speed)
+			}
+			select {
+			case finished <- completion{j, res}:
+			case <-ctx.Done():
+			}
+		}()
+		return nil
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case result := <-l.opening:
+			if result.err != nil {
+				l.opening = nil
+				l.problem = result.err
+				emit(object{"type": "offline", "text": result.err.Error()})
+			} else {
+				l, thread = result.link, result.thread
+				ready()
+			}
+			if err := startModel(); err != nil {
+				return err
+			}
+		case now := <-tick.C:
+			if d.svc.Session.ObservationError() != nil {
+				return errors.New("Аварийная остановка. Проверьте stop-файл и перезапустите приложение.")
+			}
+			// Local producer lifetime is independent of model turns. Even while
+			// idle, stop on a lost display, a revoked permission or a lock.
+			if stream != nil && !now.Before(nextCheck) {
+				rev, err := stream.Revision(ctx)
+				if err != nil || (rev == 0 && (currentFrame != 0 || now.Sub(streamStart) > 8*time.Second)) {
+					return errors.New("Трансляция экрана остановлена. Проверьте доступ к записи экрана и подключение мониторов.")
+				}
+				if currentFrame == 0 && rev != 0 {
+					emit(object{"type": "live_ready"})
+				}
+				currentFrame = rev
+				nextCheck = now.Add(600 * time.Millisecond)
+				if rev == 0 {
+					nextCheck = now.Add(100 * time.Millisecond)
+				}
+			}
+			t := active
+			if t == nil {
+				continue
+			}
+			if !t.stopping.IsZero() {
+				if now.Sub(t.stopping) > 4*time.Second {
+					return errors.New("Остановлено. Подключитесь заново.")
+				}
+				continue
+			}
+			if now.Sub(t.started) > 10*time.Minute || (t.id == "" && now.Sub(t.started) > 30*time.Second) {
+				if err := stop(); err != nil {
+					return err
+				}
+				continue
+			}
+		case p := <-progress:
+			if active == p.turn && active.runningSequence() && !active.holding && active.stopping.IsZero() {
+				emit(object{"type": "sequence_progress", "count": p.checked, "total": active.sequenceTotal})
+			}
+		case result := <-previews:
+			if active == nil && result.id == previewID && d.svc.Session.ObservationError() == nil {
+				emit(object{"type": "preview", "preview_id": result.id, "marks": result.marks})
+				clearPreview()
+			}
+		case c, ok := <-commands:
+			if !ok {
+				return nil
+			}
+			// Only the matching native request can complete this tool.
+			if c.Type == "caption_result" {
+				if active != nil && active.job != nil {
+					j := active.job
+					if !j.obsolete && j.captionAck != nil && c.CaptionID == j.captionID {
+						select {
+						case j.captionAck <- c.CaptionResult:
+						default:
+						}
+					}
+				}
+				continue
+			}
+			// Captions are data for an existing request. They never enter
+			// shortcut parsing, user steering, approval or task creation.
+			if c.Type == "audio_update" || c.Type == "audio_off" {
+				if active != nil && active.playback != nil && active.stream == stream && stream != nil {
+					if c.Type == "audio_off" {
+						active.playback = nil
+						active.panel = nil
+						active.requestText = ""
+					} else if active.stopping.IsZero() {
+						active.playback.update(c.Audio)
+					}
+				}
+				continue
+			}
+			clearPreview()
+			switch c.Type {
+			case "live_start":
+				// This command is accepted only from the panel's private stdin.
+				// It is not exposed as a tool or parsed from model or screen text.
+				if c.Scope != "desktop" || active != nil || stream != nil {
+					emit(object{"type": "warning", "text": "Трансляция доступна между задачами."})
+					continue
+				}
+				st, err := d.svc.OpenLiveStream(ctx)
+				if err != nil {
+					return errors.New("Не удалось включить трансляцию. Проверьте «Запись экрана» для Codex Vision и настройку images.")
+				}
+				stream, streamStart = st, time.Now()
+			case "live_stop":
+				if stream == nil {
+					continue
+				}
+				closeStream()
+				if err := stop(); err != nil {
+					return err
+				}
+				emit(object{"type": "live_stopped"})
+			case "windows":
+				if active != nil {
+					emit(object{"type": "warning", "text": "Выбор окна доступен между задачами."})
+					continue
+				}
+				entries, err := d.windows(ctx)
+				if err != nil {
+					emit(object{"type": "warning", "text": "Не удалось получить список окон."})
+					continue
+				}
+				emit(object{"type": "windows", "windows": entries})
+			case "preview":
+				// Unfinished speech can ONLY show a local hint. Never start a
+				// turn, capture pixels or grant input based on partial speech.
+				q := parseShortcut(c.Text, false, false)
+				if active != nil || c.Preview == 0 || (q.kind != "hint" && q.kind != "center") {
+					continue
+				}
+				run, cancel := context.WithTimeout(ctx, 220*time.Millisecond)
+				previewID, cancelPreview = c.Preview, cancel
+				go func(id uint64) {
+					defer cancel()
+					res := d.quick(run, q, "rapid")
+					if !res.Success || len(res.Marks) == 0 || run.Err() != nil {
+						return
+					}
+					select {
+					case previews <- previewResult{id, res.Marks}:
+					case <-run.Done():
+					}
+				}(c.Preview)
+			case "hold":
+				if active != nil && active.stopping.IsZero() {
+					active.hold(d)
+					emit(object{"type": "held"})
+				}
+			case "stop", "cancel_task":
+				if stream != nil && c.Type == "stop" {
+					closeStream()
+					emit(object{"type": "live_stopped"})
+				}
+				if err := stop(); err != nil {
+					return err
+				}
+			case "submit":
+				if c.Live != (stream != nil) || (c.Live && (c.Scope != "desktop" || currentFrame == 0)) {
+					emit(object{"type": "error", "text": "Трансляция ещё не готова или уже выключена."})
+					continue
+				}
+				if c.Audio != nil && (!c.Live || d.svc.Config.Mode != "observe" || !c.Audio.valid()) {
+					emit(object{"type": "error", "text": "Звук компьютера доступен в режиме LIVE с подсказками. Проверьте язык и режим панели."})
+					continue
+				}
+				text := strings.TrimSpace(c.Text)
+				if text == "" || len(text) > 32768 {
+					emit(object{"type": "warning", "text": "Команда пуста или слишком длинная"})
+					continue
+				}
+				if active != nil {
+					if !active.stopping.IsZero() {
+						emit(object{"type": "warning", "text": "Дождитесь остановки перед новой командой"})
+						continue
+					}
+					// Cancel any old input immediately, not when the model reads the correction.
+					active.hold(d)
+					active.holding = false
+					active.setPanel(c)
+					active.playback.update(c.Audio)
+					if err := active.steerUser(l, thread, text); err != nil {
+						return err
+					}
+					emit(object{"type": "steering"})
+					if err := startModel(); err != nil {
+						return err
+					}
+					continue
+				}
+				if c.Speed != "smooth" && c.Speed != "rapid" {
+					c.Speed = "fast"
+				}
+				task, cancel := context.WithCancel(ctx)
+				active = &turn{ctx: task, cancel: cancel, started: time.Now(), speed: c.Speed, feed: c.Feed, calls: map[string]bool{}, steer: map[string]bool{}}
+				active.model, active.priority = c.Model, c.Priority
+				active.scope = c.Scope
+				active.stream = stream
+				active.quick = c.Quick
+				active.prepareInput = c.Quick && stream != nil && d.svc.Config.Mode == "assist" && d.allowed["desktop_act"]
+				active.setPanel(c)
+				if c.Audio != nil {
+					active.playback = &playback{latest: c.Audio}
+				}
+				if stream != nil {
+					active.feed = true
+				}
+				emit(object{"type": "working"})
+				if d.svc.Config.Mode == "assist" {
+					d.svc.RecheckPanelFocus(task)
+				}
+				if c.Quick && (c.Scope == "" || c.Scope == "desktop") {
+					q := parseShortcut(text, d.svc.Config.Mode == "assist", d.svc.Config.ConfirmEachAction)
+					if q.kind != "" {
+						run, stopLocal := context.WithCancel(task)
+						j := &job{turn: active, cancel: stopLocal, local: true}
+						active.job = j
+						emit(object{"type": "tool", "name": "local_" + q.kind})
+						go func() {
+							res := d.quickOn(run, q, j.turn.speed, j.turn.stream)
+							select {
+							case finished <- completion{j, res}:
+							case <-ctx.Done():
+							}
+						}()
+						continue
+					}
+				}
+				active.pending = text
+				if err := startModel(); err != nil {
+					return err
+				}
+			}
+		case done := <-finished:
+			j := done.job
+			j.cancel()
+			if active != j.turn || j.obsolete || active.ctx.Err() != nil {
+				done.result = message(false, "Cancelled by user. Input may have posted. Do not retry.")
+			}
+			if active == j.turn {
+				active.job = nil
+				if j.obsolete {
+					d.svc.Observer.Stop()
+				}
+				if done.result.Marks != nil {
+					emit(object{"type": "marks", "marks": done.result.Marks})
+				}
+				emit(object{"type": "tool_end"})
+				if active.recordFrame(done.result, d) && j.firstRequest == "" && !j.local {
+					active.frames++
+					emit(object{"type": "frame", "count": active.frames})
+				}
+				if j.firstRequest == "" && !j.local {
+					active.playback.attach(&done.result)
+				}
+			}
+			if j.local {
+				if active != j.turn {
+					continue
+				}
+				if active.ctx.Err() != nil || active.holding {
+					cleanup()
+					emit(object{"type": "stopped"})
+					continue
+				}
+				if active.buffered != "" {
+					// The user changed direction while a local action was being
+					// checked. Never reissue it or present an unverified outcome.
+					cleanup()
+					emit(object{"type": "error", "text": "Предыдущая команда прервана. Проверьте результат перед новой командой."})
+					continue
+				}
+				event := object{"type": "done", "local_ms": time.Since(active.started).Milliseconds()}
+				if !done.result.Success {
+					event["type"] = "error"
+					event["text"] = done.result.Items[0]["text"]
+				}
+				cleanup()
+				emit(event)
+				continue
+			}
+			if j.firstRequest != "" {
+				if active != j.turn {
+					continue
+				}
+				if active.ctx.Err() != nil || active.holding {
+					cleanup()
+					emit(object{"type": "stopped"})
+					continue
+				}
+				input := done.result.initialImage()
+				if len(input) == 0 && active.scope != "" {
+					reason := "Снимок отменён. Уточните команду ещё раз."
+					if !j.obsolete && len(done.result.Items) > 0 {
+						reason, _ = done.result.Items[0]["text"].(string)
+					}
+					cleanup()
+					emit(object{"type": "error", "text": reason})
+					continue
+				}
+				if len(input) > 0 {
+					emit(object{"type": "frame", "count": 1})
+					active.frames = 1
+				}
+				if err := active.begin(l, thread, j.firstRequest, input); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := respond(j.id, done.result); err != nil {
+				return err
+			}
+		case p, ok := <-l.in:
+			if !ok {
+				return errors.New("Codex отключился. Проверьте codex login.")
+			}
+			if p.Method == "" {
+				if active == nil {
+					continue
+				}
+				id := string(p.ID)
+				if id == active.startID {
+					var reply notice
+					if p.Error != nil || json.Unmarshal(p.Result, &reply) != nil {
+						reason := ""
+						if p.Error != nil {
+							reason = p.Error.Message
+						}
+						cleanup()
+						emit(object{"type": "error", "text": responseError(reason)})
+						continue
+					}
+					if err := active.accept(l, thread, reply.Turn.ID); err != nil {
+						return err
+					}
+				} else if active.steer[id] {
+					delete(active.steer, id)
+					if p.Error != nil {
+						if err := stop(); err != nil {
+							return err
+						}
+						emit(object{"type": "warning", "text": "Уточнение не принято. Запустите новую задачу."})
+					}
+				}
+				continue
+			}
+			var n notice
+			_ = json.Unmarshal(p.Params, &n)
+			if len(p.ID) > 0 {
+				if p.Method != "item/tool/call" {
+					if err := l.decline(p.ID); err != nil {
+						return err
+					}
+					continue
+				}
+				t := active
+				if t == nil || t.holding || t.id == "" || n.Thread != thread || n.TurnID != t.id || n.CallID == "" || n.Namespace != "" || t.calls[n.CallID] || t.ctx.Err() != nil || t.job != nil || t.correctionsPending() || len(t.calls) >= 120 {
+					if err := respond(p.ID, message(false, "Inactive, duplicate, busy or stale tool call. Do not replay.")); err != nil {
+						return err
+					}
+					continue
+				}
+				t.calls[n.CallID] = true
+				if t.plan != nil && n.Tool != "vision_sequence" {
+					if err := respond(p.ID, message(false, "Collect the pending edits first with vision_sequence after="+t.plan.token)); err != nil {
+						return err
+					}
+					continue
+				}
+				if n.Tool == "vision_sequence" {
+					plan, ahead, err := d.compileSequence(n.Arguments, t.plan)
+					if !t.quick || err != nil {
+						reason := "Local sequences disabled in the panel."
+						if t.quick {
+							reason = err.Error()
+						}
+						if err := respond(p.ID, message(false, reason)); err != nil {
+							return err
+						}
+						continue
+					}
+					t.sequenceTotal = len(plan.batches)
+					if t.plan != nil {
+						t.sequenceTotal += t.plan.batches
+					}
+					plan.verified = func(checked int) {
+						// Status is for the local panel only. A slow renderer must
+						// never hold up input or trigger a new model request.
+						select {
+						case progress <- sequenceProgress{t, checked}:
+						default:
+						}
+					}
+					emit(object{"type": "tool", "name": "vision_sequence"})
+					if ahead {
+						planSequence++
+						token := "plan-" + strconv.FormatUint(planSequence, 10)
+						t.startSequence(d, plan, token)
+						if err := respond(p.ID, message(true, "Accepted, still running. No outcome yet. Prepare independent edits now. Call vision_sequence with after="+token+" and optional batches to collect the result before replying.")); err != nil {
+							return err
+						}
+					} else {
+						prev := t.plan
+						t.plan = nil
+						run, cancel := context.WithTimeout(t.ctx, 60*time.Second)
+						j := &job{turn: t, id: p.ID, sequence: true, cancel: func() {
+							cancel()
+							if prev != nil {
+								prev.cancel()
+							}
+						}}
+						t.job = j
+						go func() {
+							r := d.runSequence(run, plan, prev, t.scope, t.speed)
+							select {
+							case finished <- completion{j, r.result}:
+							case <-ctx.Done():
+							}
+						}()
+					}
+					continue
+				}
+				if n.Tool == "vision_captions" {
+					call, why := t.captionCall(n.Arguments)
+					if why != "" {
+						if err := respond(p.ID, message(false, why)); err != nil {
+							return err
+						}
+						continue
+					}
+					// One native change per human message. Neither passive
+					// frames nor transcribed audio can re-arm this grant.
+					t.requestText = ""
+					captionSequence++
+					run, cancel := context.WithCancel(t.ctx)
+					j := &job{turn: t, id: p.ID, cancel: cancel, captionID: strconv.FormatUint(captionSequence, 10), captionAck: make(chan string, 1)}
+					t.job = j
+					emit(object{"type": "caption_request", "id": j.captionID, "mode": call.Mode, "position": call.Position, "revision": t.panel.Revision})
+					go func() {
+						result := captionResponse(run, j.captionAck)
+						select {
+						case finished <- completion{j, result}:
+						case <-ctx.Done():
+						}
+					}()
+					continue
+				}
+				run, cancel := context.WithCancel(t.ctx)
+				j := &job{turn: t, id: p.ID, cancel: cancel}
+				t.job = j
+				emit(object{"type": "tool", "name": n.Tool})
+				frame := t.frameForResult()
+				go func(shot *mcpserver.LiveSnapshot) {
+					result := d.scopeTool(run, n.Tool, n.Arguments, t.speed, t.scope, shot, t.stream)
+					if t.prepareInput && (n.Tool == "window_focus" || n.Tool == "mouse_drag") {
+						d.afterFocus(run, n.Arguments, t.speed, &result)
+					}
+					frame.attach(run, d, &result)
+					select {
+					case finished <- completion{j, result}:
+					case <-ctx.Done():
+					}
+				}(t.snapshot)
+				continue
+			}
+			if active == nil || active.startID == "" || n.Thread != thread {
+				continue
+			}
+			if p.Method == "turn/started" {
+				if err := active.accept(l, thread, n.Turn.ID); err != nil {
+					return err
+				}
+				continue
+			}
+			if active.id == "" {
+				continue
+			}
+			if p.Method == "turn/completed" && n.Turn.ID == active.id {
+				state := "done"
+				reason := ""
+				switch {
+				case !active.stopping.IsZero() || n.Turn.Status == "interrupted":
+					state = "stopped"
+				case n.Turn.Status != "completed":
+					state = "error"
+					if n.Turn.Error != nil {
+						reason = n.Turn.Error.Message
+					}
+					reason = responseError(reason)
+				case active.runningSequence():
+					state = "error"
+					reason = "Серия остановлена без проверки результата. Проверьте окно перед продолжением."
+				case active.correctionsPending():
+					state = "error"
+					reason = "Уточнение не успело примениться. Отправьте его ещё раз."
+				}
+				cleanup()
+				emit(object{"type": state, "text": reason})
+			} else if n.TurnID == active.id && active.stopping.IsZero() && !active.runningSequence() {
+				if p.Method == "item/agentMessage/delta" && n.Delta != "" {
+					emit(object{"type": "delta", "id": n.ItemID, "text": n.Delta})
+				}
+				if p.Method == "item/completed" && n.Item.Type == "agentMessage" && n.Item.Text != "" {
+					emit(object{"type": "answer", "id": n.Item.ID, "text": n.Item.Text})
+				}
+			}
+		}
+	}
+}

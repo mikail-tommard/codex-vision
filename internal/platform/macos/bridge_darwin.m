@@ -3,7 +3,6 @@
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
-#import <ImageIO/ImageIO.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <objc/message.h>
 #include <libproc.h>
@@ -31,14 +30,26 @@ static int boolValue(CFDictionaryRef dict, CFStringRef key, int absent) {
  if(CFGetTypeID(value)==CFNumberGetTypeID()){int n=0;if(CFNumberGetValue((CFNumberRef)value,kCFNumberIntType,&n)&&(n==0||n==1))return n;}
  return -1;
 }
-void cv_read_permissions(cv_permission_state *s) { @autoreleasepool {
+// A CLI helper with no AppKit registration can receive kAXErrorCannotComplete
+// for the system-wide focused application even when the per-app AX provider
+// is healthy. Register a non-activating process, never an alternative PID
+// source. All normal permissions, focus checks and failure paths still apply.
+int cv_start_background_app(void) { @autoreleasepool {
+ if(!NSThread.isMainThread)return -1;
+ NSApplication *app=NSApplication.sharedApplication;
+ if(app.activationPolicy!=NSApplicationActivationPolicyAccessory && ![app setActivationPolicy:NSApplicationActivationPolicyAccessory])return -2;
+ [app finishLaunching];
+ return 1;
+}}
+void cv_service_app_events(void) { @autoreleasepool {
+ CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.04,true);
+}}
+// Read each required permission at the point of use. Asking TCC for screen
+// capture or posting permissions on every read-only geometry lookup can cost
+// more than all AX and Quartz queries combined. No answers are cached.
+static void readConsole(cv_permission_state *s) { @autoreleasepool {
  memset(s,0,sizeof(*s));s->on_console=-1;s->login_done=-1;s->screen_locked=-1;
  s->effective_uid=(unsigned int)geteuid();
- // Correct native ABI: Boolean return is normalized to int at this C boundary.
- // Never cache these answers in the application; reread on every diagnostic/action.
- s->accessibility_permission=AXIsProcessTrusted()?1:0;
- s->post_event_permission=CGPreflightPostEventAccess()?1:0;
- s->screen_capture_permission=CGPreflightScreenCaptureAccess()?1:0;
  CFDictionaryRef session=CGSessionCopyCurrentDictionary();if(!session)return;
  s->session_available=1;
  s->on_console=boolValue(session,kCGSessionOnConsoleKey,-1);
@@ -48,6 +59,15 @@ void cv_read_permissions(cv_permission_state *s) { @autoreleasepool {
  CFTypeRef uid=CFDictionaryGetValue(session,kCGSessionUserIDKey);int64_t n=-1;
  if(uid&&CFGetTypeID(uid)==CFNumberGetTypeID()&&CFNumberGetValue((CFNumberRef)uid,kCFNumberSInt64Type,&n)&&n>=0&&n<=UINT32_MAX){s->session_uid_known=1;s->session_uid=(unsigned int)n;}
  CFRelease(session);
+}}
+void cv_read_action_permissions(cv_permission_state *s,int postEvents) { @autoreleasepool {
+ readConsole(s);
+ s->accessibility_permission=AXIsProcessTrusted()?1:0;
+ if(postEvents)s->post_event_permission=CGPreflightPostEventAccess()?1:0;
+}}
+void cv_read_permissions(cv_permission_state *s) { @autoreleasepool {
+ cv_read_action_permissions(s,1);
+ s->screen_capture_permission=CGPreflightScreenCaptureAccess()?1:0;
 }}
 void cv_request_accessibility(void) { @autoreleasepool {
  // kAXTrustedCheckOptionPrompt requires CFBoolean, not a C bool pointer.
@@ -68,8 +88,12 @@ static const char *consoleFailure(const cv_permission_state *s) {
  return NULL;
 }
 static int requireConsole(char **error) {
- cv_permission_state s;cv_read_permissions(&s);const char *reason=consoleFailure(&s);if(reason)return fail(error,@(reason));return 1;
+ cv_permission_state s;readConsole(&s);const char *reason=consoleFailure(&s);if(reason)return fail(error,@(reason));return 1;
 }
+int cv_stream_authorized(void) { @autoreleasepool {
+ cv_permission_state s;readConsole(&s);
+ return !consoleFailure(&s) && CGPreflightScreenCaptureAccess();
+}}
 const char *cv_permission_failure(const cv_permission_state *s,int checks) {
  const char *reason=consoleFailure(s);if(reason)return reason;
  if(checks>=1&&!s->accessibility_permission)return "accessibility_permission_denied: AXIsProcessTrusted returned false for this MCP process; call macos_permission_diagnostics with request_accessibility=true and grant the identity shown by macOS";
@@ -77,7 +101,7 @@ const char *cv_permission_failure(const cv_permission_state *s,int checks) {
  return NULL;
 }
 static int requireAccessibility(char **error,int postEvents) {
- cv_permission_state s;cv_read_permissions(&s);const char *reason=cv_permission_failure(&s,postEvents?2:1);if(reason)return fail(error,@(reason));return 1;
+ cv_permission_state s;cv_read_action_permissions(&s,postEvents);const char *reason=cv_permission_failure(&s,postEvents?2:1);if(reason)return fail(error,@(reason));return 1;
 }
 void cv_request_screen_capture(void) { (void)CGRequestScreenCaptureAccess(); }
 char *cv_process_identity(void) { @autoreleasepool {
@@ -194,18 +218,17 @@ char *cv_windows(int active) { @autoreleasepool {
  }
  return json(out);
 }}
-static NSData *png(CGImageRef image) {
- if(!image)return nil;NSMutableData *out=[NSMutableData data];CGImageDestinationRef dest=CGImageDestinationCreateWithData((__bridge CFMutableDataRef)out,CFSTR("public.png"),1,NULL);if(!dest)return nil;
- CGImageDestinationAddImage(dest,image,NULL);BOOL ok=CGImageDestinationFinalize(dest);CFRelease(dest);return ok?out:nil;
-}
-// Async callbacks own this state even after timeout; no stack pointers escape.
+// The asynchronous provider retains only its own image. It never sees the Go
+// pixel buffer, even if a callback arrives after a ScreenCaptureKit timeout.
 @interface CVShot : NSObject
-@property(nonatomic,strong) NSData *data;
+@property(nonatomic,assign) CGImageRef image;
 @property(nonatomic,strong) NSString *error;
 @end
 @implementation CVShot
+- (void)dealloc { if (_image) CGImageRelease(_image); }
 @end
-int cv_capture(uint32_t display, cv_capture_rect expected, cv_capture_rect region, int timeout_ms, void **bytes, size_t *length, char **error) { @autoreleasepool {
+static int renderShot(CVShot *state, cv_capture_rect region, unsigned char *rgba, char **error);
+int cv_capture(uint32_t display, cv_capture_rect expected, cv_capture_rect region, int timeout_ms, unsigned char *rgba, size_t length, char **error) { @autoreleasepool {
  if(!requireConsole(error))return 0;
  if(!CGPreflightScreenCaptureAccess())return fail(error,@"Screen Recording permission missing: run --request-permissions, grant it in System Settings > Privacy & Security > Screen Recording, then restart the server/host app");
  CGRect bounds=CGDisplayBounds(display);if(CGRectIsEmpty(bounds))return fail(error,@"display is no longer available");
@@ -213,36 +236,57 @@ int cv_capture(uint32_t display, cv_capture_rect expected, cv_capture_rect regio
  if(!CGRectEqualToRect(bounds,CGRectMake(expected.x,expected.y,expected.width,expected.height)) ||
     CGRectIsEmpty(global) || !CGRectContainsRect(bounds,global))
    return fail(error,@"display geometry changed before regional capture");
- if(global.size.width*global.size.height>32000000)return fail(error,@"region exceeds pixel budget");
+ if(global.size.width*global.size.height>32000000 || !rgba ||
+    length!=(size_t)region.width*region.height*4)return fail(error,@"region exceeds pixel budget or has invalid buffer");
  CGRect local=CGRectOffset(global,-bounds.origin.x,-bounds.origin.y);
- NSData *data=nil;
-Class manager=NSClassFromString(@"SCScreenshotManager");SEL captureSelector=NSSelectorFromString(@"captureImageWithFilter:configuration:completionHandler:");
+ CVShot *state=[CVShot new];
+ Class manager=NSClassFromString(@"SCScreenshotManager");SEL captureSelector=NSSelectorFromString(@"captureImageWithFilter:configuration:completionHandler:");
  if(manager&&[manager respondsToSelector:captureSelector]) {
- CVShot *state=[CVShot new];dispatch_semaphore_t done=dispatch_semaphore_create(0);
+ dispatch_semaphore_t done=dispatch_semaphore_create(0);
  [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *content,NSError *err){
  if(err){state.error=err.localizedDescription;dispatch_semaphore_signal(done);return;}
  SCDisplay *target=nil;for(SCDisplay *item in content.displays)if(item.displayID==display){target=item;break;}
  if(!target){state.error=@"display not available in ScreenCaptureKit";dispatch_semaphore_signal(done);return;}
  SCContentFilter *filter=[[SCContentFilter alloc]initWithDisplay:target excludingWindows:@[]];SCStreamConfiguration *cfg=[SCStreamConfiguration new];cfg.sourceRect=local;cfg.width=(size_t)global.size.width;cfg.height=(size_t)global.size.height;cfg.showsCursor=NO;
  typedef void(*CaptureFunction)(id,SEL,SCContentFilter*,SCStreamConfiguration*,void(^)(CGImageRef,NSError*));
- ((CaptureFunction)objc_msgSend)(manager,captureSelector,filter,cfg,^(CGImageRef image,NSError *captureError){state.error=captureError.localizedDescription;state.data=png(image);dispatch_semaphore_signal(done);});
+ ((CaptureFunction)objc_msgSend)(manager,captureSelector,filter,cfg,^(CGImageRef image,NSError *captureError){
+   state.error=captureError.localizedDescription;
+   if(image)state.image=CGImageRetain(image);
+   dispatch_semaphore_signal(done);
+ });
  }];
  if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,(int64_t)timeout_ms*NSEC_PER_MSEC))!=0)return fail(error,@"ScreenCaptureKit timed out");
- if(state.error)return fail(error,state.error);data=state.data;
+ if(state.error)return fail(error,state.error);
  } else {
  // macOS 13 fallback; resolved dynamically to keep builds compatible with SDKs
  // where the old declaration is unavailable. SCK is selected at runtime on 14+, even when built with SDK 13.
  typedef CGImageRef(*LegacyShot)(CGRect,CGWindowListOption,CGWindowID,CGWindowImageOption);
  LegacyShot capture=(LegacyShot)dlsym(RTLD_DEFAULT,"CGWindowListCreateImage");
  if(!capture)return fail(error,@"legacy capture unavailable; rebuild with macOS SDK 14+ for ScreenCaptureKit");
- CGImageRef image=capture(global,kCGWindowListOptionOnScreenOnly,kCGNullWindowID,kCGWindowImageNominalResolution);data=png(image);if(image)CGImageRelease(image);
+ state.image=capture(global,kCGWindowListOptionOnScreenOnly,kCGNullWindowID,kCGWindowImageNominalResolution);
  }
- if(!data)return fail(error,@"screen capture returned no image; verify Screen Recording permission and SDK/runtime support");
- if(!requireConsole(error))return 0;
+ if(!renderShot(state,region,rgba,error))return 0;
  if(!CGRectEqualToRect(bounds,CGDisplayBounds(display)))return fail(error,@"display geometry changed during capture");
- if(data.length>134217728)return fail(error,@"encoded image exceeds memory budget");
- *bytes=malloc(data.length);if(!*bytes)return fail(error,@"out of memory");memcpy(*bytes,data.bytes,data.length);*length=data.length;return 1;
+ return 1;
 }}
+static int renderShot(CVShot *state, cv_capture_rect region, unsigned char *rgba, char **error) {
+ if(!state.image)return fail(error,@"screen capture returned no image; verify Screen Recording permission and SDK/runtime support");
+ if(CGImageGetWidth(state.image)!=(size_t)region.width || CGImageGetHeight(state.image)!=(size_t)region.height)
+   return fail(error,@"regional capture dimensions differ from requested desktop bounds");
+ // Convert once to Go image.RGBA, with sRGB values and premultiplied alpha.
+ // The context is synchronous and is destroyed before returning to Go.
+ CGColorSpaceRef rgb=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+ if(!rgb)return fail(error,@"sRGB color space unavailable");
+ CGContextRef bitmap=CGBitmapContextCreate(rgba,region.width,region.height,8,(size_t)region.width*4,
+                                         rgb,kCGBitmapByteOrder32Big|kCGImageAlphaPremultipliedLast);
+ CGColorSpaceRelease(rgb);
+ if(!bitmap)return fail(error,@"could not create capture pixel buffer");
+ CGContextSetBlendMode(bitmap,kCGBlendModeCopy);
+ CGContextDrawImage(bitmap,CGRectMake(0,0,region.width,region.height),state.image);
+ CGContextRelease(bitmap);
+ if(!requireConsole(error))return 0;
+ return 1;
+}
 // Defined below with the structural AX helpers; no field values are read.
 static id uiAttribute(AXUIElementRef element,CFStringRef name);
 static CGRect uiBounds(AXUIElementRef element);
@@ -294,6 +338,57 @@ static NSDictionary *focusTarget(uint32_t window,pid_t expected) {
  for(NSDictionary *w in allWindowInfo())if([w[(__bridge NSString*)kCGWindowNumber] unsignedIntValue]==window&&(!expected||[w[(__bridge NSString*)kCGWindowOwnerPID]intValue]==expected))return w;
  return nil;
 }
+// An isolated window capture never falls back to copying the same rectangle
+// on the active desktop. Other apps can cover the entire requested window.
+static BOOL sameCaptureWindow(uint32_t window, int pid, cv_capture_rect expected) {
+ NSDictionary *w=focusTarget(window,pid);
+ CGRect b;
+ if(!w || [w[(__bridge NSString*)kCGWindowLayer] intValue]!=0 ||
+    !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(__bridge NSString*)kCGWindowBounds],&b))return NO;
+ return CGRectEqualToRect(b,CGRectMake(expected.x,expected.y,expected.width,expected.height));
+}
+int cv_capture_window(uint32_t window, int pid, cv_capture_rect bounds, int timeout_ms, unsigned char *rgba, size_t length, char **error) { @autoreleasepool {
+ if(!requireConsole(error))return 0;
+ if(!CGPreflightScreenCaptureAccess())return fail(error,@"Screen Recording permission required");
+ if(!window || pid<=0 || bounds.width<=0 || bounds.height<=0 || (int64_t)bounds.width*bounds.height>32000000 ||
+    !rgba || length!=(size_t)bounds.width*bounds.height*4 || !sameCaptureWindow(window,pid,bounds))
+   return fail(error,@"window is no longer available");
+ CVShot *state=[CVShot new];
+ Class manager=NSClassFromString(@"SCScreenshotManager");
+ SEL captureSelector=NSSelectorFromString(@"captureImageWithFilter:configuration:completionHandler:");
+ if(manager && [manager respondsToSelector:captureSelector]) {
+   dispatch_semaphore_t done=dispatch_semaphore_create(0);
+   [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:NO completionHandler:^(SCShareableContent *content,NSError *err){
+     SCWindow *target=nil;
+     for(SCWindow *candidate in content.windows){
+       if(candidate.windowID==window && candidate.owningApplication.processID==pid){target=candidate;break;}
+     }
+     if(err || !target){state.error=@"window not available to ScreenCaptureKit";dispatch_semaphore_signal(done);return;}
+     SCContentFilter *filter=[[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
+     SCStreamConfiguration *cfg=[SCStreamConfiguration new];
+     cfg.width=bounds.width;cfg.height=bounds.height;cfg.showsCursor=NO;
+     SEL noShadow=NSSelectorFromString(@"setIgnoreShadowsSingleWindow:");
+     if([cfg respondsToSelector:noShadow])((void(*)(id,SEL,BOOL))objc_msgSend)(cfg,noShadow,YES);
+     typedef void(*CaptureFunction)(id,SEL,SCContentFilter*,SCStreamConfiguration*,void(^)(CGImageRef,NSError*));
+     ((CaptureFunction)objc_msgSend)(manager,captureSelector,filter,cfg,^(CGImageRef image,NSError *captureError){
+       state.error=captureError.localizedDescription;
+       if(image)state.image=CGImageRetain(image);
+       dispatch_semaphore_signal(done);
+     });
+   }];
+   if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,(int64_t)timeout_ms*NSEC_PER_MSEC))!=0)
+     return fail(error,@"window capture timed out");
+   if(state.error)return fail(error,state.error);
+ } else {
+   typedef CGImageRef(*WindowShot)(CGRect,CGWindowListOption,CGWindowID,CGWindowImageOption);
+   WindowShot capture=(WindowShot)dlsym(RTLD_DEFAULT,"CGWindowListCreateImage");
+   if(!capture)return fail(error,@"window capture unavailable");
+   state.image=capture(CGRectNull,kCGWindowListOptionIncludingWindow,window,kCGWindowImageNominalResolution|kCGWindowImageBoundsIgnoreFraming);
+ }
+ if(!renderShot(state,bounds,rgba,error))return 0;
+ if(!sameCaptureWindow(window,pid,bounds))return fail(error,@"window changed during capture");
+ return 1;
+}}
 static BOOL activateFocusApp(NSRunningApplication *running,char **error){
  if(!running){fail(error,@"target application is no longer running");return NO;}
  if(running.hidden&&![running unhide]){fail(error,@"macOS denied unhiding the target application");return NO;}

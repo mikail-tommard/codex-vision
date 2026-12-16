@@ -1,0 +1,263 @@
+package live
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"example.com/codex-vision/internal/platform"
+)
+
+func TestLocalGrammar(t *testing.T) {
+	for _, test := range []struct {
+		text           string
+		assist, review bool
+		kind, label    string
+	}{
+		{"покажи центр окна", false, false, "center", ""},
+		{"Где кнопка «Поиск»?", false, false, "hint", "поиск"},
+		{"Покажи надпись «Экспорт»", false, false, "text", "экспорт"},
+		{"Покажи папку docs", false, false, "text", "docs"},
+		{"Где папка док с?", false, false, "text", "docs"},
+		{"Покажи папку дог с", true, false, "text", "docs"},
+		{"Покажи надпись докс", false, false, "text", "docs"},
+		{"Покажи папку docs в VS Code", true, false, "", ""},
+		{"Покажи папку ~/docs", true, false, "", ""},
+		{"Нажми папку док с", true, false, "", ""},
+		{"найди надпись Печать и нажми кнопку", true, false, "", ""},
+		{"ПРОКРУТИ ВНИЗ.", true, false, "down", ""},
+		{"прокрути вверх", false, false, "", ""},
+		{"scroll down and send", true, true, "", ""},
+		{"не нажми кнопку Play", true, true, "", ""},
+		{"press tab?", true, true, "", ""},
+		{"наведи курсор на кнопку Пауза", true, false, "point", "пауза"},
+		{"нажми кнопку «Отправить»", true, false, "", ""},
+		{"нажми кнопку Play", true, false, "click", "play"},
+		{"нажми кнопку Настройки", true, true, "click", "настройки"},
+		{"нажми кнопку Назад и открой окно", true, true, "", ""},
+		{"нажми кнопку Выход", false, true, "", ""},
+		{"click button \"\"", true, true, "", ""},
+		{"click button Play\nnow", true, false, "", ""},
+	} {
+		got := parseShortcut(test.text, test.assist, test.review)
+		if got.kind != test.kind || got.label != test.label {
+			t.Errorf("%q => %#v", test.text, got)
+		}
+	}
+}
+func TestLocalAndPrefetch(t *testing.T) {
+	d, s := testDesktop(t, false)
+	ctx, cancel := context.WithCancel(t.Context())
+	in, out, ui, commands := make(chan packet, 32), make(chan object, 32), make(chan object, 32), make(chan command, 32)
+	rpc := &link{ctx: ctx, in: in, out: out}
+	exit := make(chan error, 1)
+	go func() { exit <- interact(ctx, rpc, "thread", d, commands, func(v object) { ui <- v }) }()
+	t.Cleanup(func() { cancel(); next(t, exit) })
+	if next(t, ui)["type"] != "ready" {
+		t.Fatal("not ready")
+	}
+	commands <- command{Type: "submit", Text: "покажи центр окна", Quick: true, Feed: true}
+	var marked bool
+	for {
+		event := next(t, ui)
+		if event["type"] == "marks" {
+			m := event["marks"].([]mark)[0]
+			marked = m.X == 320 && m.Y == 240
+		}
+		if event["type"] == "done" {
+			break
+		}
+	}
+	if !marked || len(out) > 0 || d.svc.Observer.Status().ID != "" {
+		t.Fatal("local command touched model or capture")
+	}
+	commands <- command{Type: "submit", Text: "describe the current view", Quick: true, Feed: true}
+	packetOut := next(t, out)
+	params := packetOut["params"].(object)
+	items := params["input"].([]object)
+	if len(items) != 3 || items[1]["type"] != "image" || !strings.Contains(items[0]["text"].(string), "width=640 height=480") ||
+		strings.Contains(items[0]["text"].(string), "Synthetic test window") || items[2]["text"] != "describe the current view" {
+		t.Fatal("unsafe or missing initial image")
+	}
+	in <- packet{ID: raw(1), Result: raw(object{"turn": object{"id": "turn"}})}
+	commands <- command{Type: "hold"}
+	for next(t, ui)["type"] != "held" {
+	}
+	if d.svc.Observer.Status().State == "running" {
+		t.Fatal("held capture")
+	}
+	in <- packet{ID: raw(43), Method: "item/tool/call", Params: raw(object{"threadId": "thread", "turnId": "turn", "callId": "1", "tool": "desktop_observe", "arguments": object{}})}
+	if next(t, out)["result"].(toolReply).Success {
+		t.Fatal("held tool")
+	}
+	commands <- command{Type: "submit", Text: "change it"}
+	if next(t, out)["method"] != "turn/steer" {
+		t.Fatal("correction not sent")
+	}
+	in <- packet{ID: raw(2), Result: raw(object{"turnId": "turn"})}
+	in <- packet{Method: "turn/completed", Params: raw(object{"threadId": "thread", "turn": object{"id": "turn", "status": "completed"}})}
+	for next(t, ui)["type"] != "done" {
+	}
+	s.block.Store(true)
+	commands <- command{Type: "submit", Text: "test cancel", Feed: true}
+	next(t, s.started)
+	commands <- command{Type: "stop"}
+	for next(t, ui)["type"] != "stopped" {
+	}
+	if len(out) > 0 {
+		t.Fatal("cancelled initial screenshot reached Codex")
+	}
+}
+
+func TestColdLocalCommandAndCancellation(t *testing.T) {
+	d, _ := testDesktop(t, false)
+	ctx, cancel := context.WithCancel(t.Context())
+	opening := make(chan connection, 1)
+	in, out := make(chan packet, 8), make(chan object, 8)
+	ui, commands := make(chan object, 16), make(chan command, 16)
+	exit := make(chan error, 1)
+	go func() {
+		exit <- interact(ctx, &link{ctx: ctx, opening: opening}, "", d, commands, func(v object) { ui <- v })
+	}()
+	t.Cleanup(func() { cancel(); next(t, exit) })
+	if next(t, ui)["type"] != "local_ready" {
+		t.Fatal("local readiness must be independent of Codex")
+	}
+	commands <- command{Type: "submit", Text: "покажи центр окна", Feed: true, Quick: true, Model: "unavailable"}
+	for _, kind := range []string{"working", "tool", "marks", "tool_end", "done"} {
+		if got := next(t, ui)["type"]; got != kind {
+			t.Fatalf("want %s, got %s", kind, got)
+		}
+	}
+	commands <- command{Type: "submit", Text: "first request", Feed: true}
+	commands <- command{Type: "stop"}
+	for next(t, ui)["type"] != "stopped" {
+	}
+	commands <- command{Type: "submit", Text: "second request"}
+	commands <- command{Type: "hold"}
+	for next(t, ui)["type"] != "held" {
+	}
+	opening <- connection{link: &link{ctx: ctx, in: in, out: out}, thread: "real"}
+	if next(t, ui)["type"] != "ready" || len(out) != 0 || d.svc.Observer.Status().ID != "" {
+		t.Fatal("cancelled or held request leaked")
+	}
+	commands <- command{Type: "submit", Text: "correction"}
+	p := next(t, out)
+	items := p["params"].(object)["input"].([]object)
+	if p["method"] != "turn/start" || len(items) != 1 || items[0]["text"] != "second request\ncorrection" {
+		t.Fatal("correction lost during startup")
+	}
+}
+
+func TestSpeechPreviewCanOnlyPoint(t *testing.T) {
+	d, s := testDesktop(t, true)
+	ctx, cancel := context.WithCancel(t.Context())
+	in, out := make(chan packet, 8), make(chan object, 8)
+	ui, commands := make(chan object, 16), make(chan command, 16)
+	exit := make(chan error, 1)
+	go func() {
+		exit <- interact(ctx, &link{ctx: ctx, in: in, out: out}, "thread", d, commands, func(v object) { ui <- v })
+	}()
+	t.Cleanup(func() { cancel(); next(t, exit) })
+	next(t, ui)
+	for i, text := range []string{"прокрути вверх", "нажми кнопку Play", "найди надпись Импорт", "покажи центр окна"} {
+		commands <- command{Type: "preview", Preview: uint64(i + 1), Text: text, Feed: true, Quick: true}
+	}
+	v := next(t, ui)
+	if v["type"] != "preview" || v["preview_id"] != uint64(4) || v["marks"].([]mark)[0].X != 320 {
+		t.Fatal(v)
+	}
+	if len(out) > 0 || len(s.Actions) != 0 || d.svc.Observer.Status().ID != "" {
+		t.Fatal("partial speech reached Codex, posted input or started capture")
+	}
+}
+
+type textFixture struct {
+	*synthetic
+	calls int
+}
+
+func (s *textFixture) LocateText(ctx context.Context, bounds platform.Rect, text string) (platform.Rect, error) {
+	s.calls++
+	if text == "export" && bounds == (platform.Rect{Width: 640, Height: 480}) {
+		return platform.Rect{X: 45, Y: 40, Width: 70, Height: 24}, ctx.Err()
+	}
+	return platform.Rect{X: 641, Width: 70, Height: 24}, nil
+}
+
+func TestLocalTextSearchScope(t *testing.T) {
+	d, s := testDesktop(t, false)
+	f := &textFixture{synthetic: s}
+	for _, enabled := range []bool{false, true} {
+		cfg := d.svc.Config
+		cfg.Images = enabled
+		desk, err := Connect(t.Context(), cfg, f, d.svc.Log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer desk.Close()
+		result := desk.quick(t.Context(), parseShortcut("find text Export", false, false), "rapid")
+		if !enabled && (result.Success || f.calls != 0) {
+			t.Fatal("images disabled but text reader called")
+		}
+		if enabled && (!result.Success || len(result.Marks) != 1 || result.Marks[0].X != 45 || f.calls != 1) {
+			t.Fatal("scoped local highlight failed")
+		}
+		if desk.quick(t.Context(), shortcut{"text", "outside"}, "rapid").Success {
+			t.Fatal("target outside window")
+		}
+		if len(s.Actions) != 0 || desk.svc.Observer.Status().ID != "" {
+			t.Fatal("text search posted input or started a stream")
+		}
+	}
+}
+
+type buttons struct {
+	*synthetic
+	count       int
+	unavailable bool
+}
+
+func (d *buttons) ReadUIContext(ctx context.Context, w platform.Window) (platform.UIContext, error) {
+	return platform.UIContext{ID: "doc1", Kind: "window"}, ctx.Err()
+}
+func (d *buttons) ReadControls(ctx context.Context, w platform.Window, n int) (platform.ControlSnapshot, error) {
+	c, _ := d.ReadUIContext(ctx, w)
+	raw := platform.ControlSnapshot{Context: &c, Truncated: d.unavailable}
+	enabled := true
+	for range d.count {
+		raw.Controls = append(raw.Controls, platform.UIControl{Identity: "button", Role: "AXButton", Label: "Play", Bounds: platform.Rect{X: 10, Y: 20, Width: 100, Height: 30}, Enabled: &enabled})
+	}
+	return raw, ctx.Err()
+}
+func TestQuickTargetRequiresEvidence(t *testing.T) {
+	d, s := testDesktop(t, true)
+	app := &buttons{synthetic: s, count: 1}
+	// Reconnect with a control reader present at construction, before any calls.
+	real, err := Connect(t.Context(), d.svc.Config, app, d.svc.Log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer real.Close()
+	action := parseShortcut("click button Play", true, false)
+	app.count = 2
+	if real.quick(t.Context(), action, "rapid").Success {
+		t.Fatal("ambiguous target")
+	}
+	app.count = 1
+	app.unavailable = true
+	if real.quick(t.Context(), action, "rapid").Success {
+		t.Fatal("truncated tree")
+	}
+	app.unavailable = false
+	if !real.quick(t.Context(), action, "rapid").Success {
+		t.Fatal("confirmed target")
+	}
+	if len(s.Actions) != 1 || s.Actions[0].Tool != "mouse_click" || s.Actions[0].X != 60 || s.Actions[0].Y != 35 {
+		t.Fatal("wrong actions", s.Actions)
+	}
+	real.svc.Session.Stop()
+	if real.quick(t.Context(), action, "rapid").Success || len(s.Actions) != 1 {
+		t.Fatal("stop ignored")
+	}
+}

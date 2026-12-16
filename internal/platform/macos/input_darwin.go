@@ -42,7 +42,7 @@ func (d *Desktop) Approve(ctx context.Context, a platform.Action, w platform.Win
 	if e := ctx.Err(); e != nil {
 		return e
 	}
-	state := d.permissionState()
+	state := d.actionPermissions(a.Tool != "app_launch" && a.Tool != "ui_fill")
 	permissionError := state.InputError()
 	if a.Tool == "app_launch" || a.Tool == "ui_fill" {
 		permissionError = state.AccessibilityError()

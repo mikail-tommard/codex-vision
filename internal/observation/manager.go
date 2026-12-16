@@ -168,6 +168,9 @@ type Manager struct {
 	sampleSig                  fingerprint
 	markerSig                  fingerprint
 	waiters                    int
+	immediateSample            bool
+	actionSource               image.Image // only the current sample during a panel action
+	verifyUntil                time.Time
 }
 
 func New(capture func(context.Context) (Sample, error), check func() error) *Manager {
@@ -315,6 +318,9 @@ func (m *Manager) Start(ctx context.Context, o Options, sources ...func(context.
 	m.generation++
 	m.focusEpoch++
 	m.waiters = 0
+	m.actionSource = nil
+	m.immediateSample = false
+	m.verifyUntil = time.Time{}
 	generation := m.generation
 	m.opts = o
 	m.cancel = cancel
@@ -391,12 +397,18 @@ func (m *Manager) loop(ctx context.Context, generation uint64, o Options, source
 			// capture already due at the base rate (busy input would starve it).
 			unchanged = 0
 			m.mu.Lock()
+			if m.generation != generation {
+				m.mu.Unlock()
+				return
+			}
+			immediate := m.immediateSample && m.waiters > 0
+			m.immediateSample = false
 			base := o.Interval
 			if m.waiters > 0 {
 				base = min(base, 250*time.Millisecond)
 			}
 			m.mu.Unlock()
-			if interval > base {
+			if immediate || interval > base {
 				if !ticker.Stop() {
 					select {
 					case <-ticker.C:
@@ -404,7 +416,11 @@ func (m *Manager) loop(ctx context.Context, generation uint64, o Options, source
 					}
 				}
 				interval = base
-				ticker.Reset(interval)
+				if immediate {
+					ticker.Reset(0)
+				} else {
+					ticker.Reset(interval)
+				}
 			}
 		case <-ticker.C:
 			ticker.Reset(interval)
@@ -553,11 +569,20 @@ func (m *Manager) loop(ctx context.Context, generation uint64, o Options, source
 			}
 			if m.waiters > 0 {
 				interval = min(o.Interval, 250*time.Millisecond)
+				// Only the short verification window after a fast panel action
+				// uses a higher sampling rate. Idle capture remains adaptive.
+				if time.Now().Before(m.verifyUntil) {
+					interval = 75 * time.Millisecond
+				}
 			}
 			frame.Sequence = m.status.Sequence
 			m.sampleSig = sig
 			m.markerSig = markerSignature(sample, sampleOptions)
 			m.preview = frame
+			m.actionSource = nil
+			if m.waiters > 0 && !m.verifyUntil.IsZero() && sampleOptions.Mode == "task" {
+				m.actionSource = sample.Image
+			}
 			m.previewSequence++
 			m.status.PreviewSequence = m.previewSequence
 			m.status.CurrentIntervalMS = interval.Milliseconds()
@@ -586,6 +611,7 @@ func (m *Manager) finish(generation uint64, state, reason string, err error) {
 	m.latest = nil
 	m.dirty = image.Rectangle{}
 	m.preview = nil
+	m.actionSource = nil
 	m.baseline = fingerprint{}
 	m.persistent = persistence{}
 	m.sampleSig = fingerprint{}

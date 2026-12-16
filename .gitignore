@@ -2,11 +2,15 @@
 /bin/
 /codex-vision
 /codex-vision.exe
+/vision-session
 /coverage.out
 *.test
 
 # Local configuration and runtime state
+/.local-state/
 /config.json
+/config*.local.json
+/config*.local.json.*
 /configs/*.local.json
 /configs/*.local.json.*
 /config.json.*

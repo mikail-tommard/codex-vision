@@ -6,13 +6,12 @@ package macos
 
 /*
 #cgo CFLAGS: -x objective-c -fobjc-arc -Wno-deprecated-declarations
-#cgo LDFLAGS: -framework Foundation -framework AppKit -framework ApplicationServices -framework CoreGraphics -framework ImageIO -framework ScreenCaptureKit -framework Security
+#cgo LDFLAGS: -framework Foundation -framework AppKit -framework ApplicationServices -framework CoreGraphics -framework ScreenCaptureKit -framework Security
 #include <stdlib.h>
 #include "bridge.h"
 */
 import "C"
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -22,7 +21,6 @@ import (
 	"fmt"
 	"image"
 	"image/draw"
-	"image/png"
 	"slices"
 	"strconv"
 	"sync"
@@ -53,7 +51,26 @@ type Desktop struct {
 	requestPermission func()
 }
 
-func New() (*Desktop, error)  { return &Desktop{ids: map[uint32]entry{}}, nil }
+func New() (*Desktop, error) { return &Desktop{ids: map[uint32]entry{}}, nil }
+
+// RunBackgroundApp must be entered on the process's initial locked thread.
+// Keep AppKit responsive while the MCP and Codex pipes run on worker threads.
+func RunBackgroundApp(work func() error) error {
+	if code := C.cv_start_background_app(); code != 1 {
+		return fmt.Errorf("AppKit could not initialize the desktop session (%d)", code)
+	}
+	done := make(chan error, 1)
+	go func() { done <- work() }()
+	for {
+		select {
+		case err := <-done:
+			return err
+		default:
+			C.cv_service_app_events()
+		}
+	}
+}
+
 func (*Desktop) Name() string { return "macos-quartz" }
 func (*Desktop) CoordinateSpace() string {
 	return "quartz logical points; top-left main display origin; captures normalized to 1 pixel per point"
@@ -138,6 +155,38 @@ func captureRect(r image.Rectangle) C.cv_capture_rect {
 	return C.cv_capture_rect{x: C.int(r.Min.X), y: C.int(r.Min.Y), width: C.int(r.Dx()), height: C.int(r.Dy())}
 }
 
+// CaptureWindow never switches spaces or activates a different application.
+func (d *Desktop) CaptureWindow(ctx context.Context, w platform.Window) (image.Image, error) {
+	if !w.Bounds.Valid() || w.ID == "" || ctx.Err() != nil {
+		return nil, fmt.Errorf("invalid window request")
+	}
+	size := image.Rect(0, 0, w.Bounds.Width, w.Bounds.Height)
+	if err := vision.Validate(size); err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	var native uint32
+	var pid int
+	for number, token := range d.ids {
+		if token.ID == w.ID && token.Process == w.Process {
+			native, pid = number, token.PID
+			break
+		}
+	}
+	d.mu.Unlock()
+	if native == 0 || pid <= 0 {
+		return nil, fmt.Errorf("stale window identity")
+	}
+	im := image.NewRGBA(size)
+	var message *C.char
+	ok := C.cv_capture_window(C.uint32_t(native), C.int(pid), captureRect(size.Add(image.Pt(w.Bounds.X, w.Bounds.Y))),
+		C.int(uiTimeout(ctx)), (*C.uchar)(unsafe.Pointer(&im.Pix[0])), C.size_t(len(im.Pix)), &message)
+	if err := nativeError(ok, message); err != nil {
+		return nil, err
+	}
+	return im, ctx.Err()
+}
+
 func (d *Desktop) Capture(ctx context.Context, r platform.Rect) (image.Image, error) {
 	if !r.Valid() {
 		return nil, fmt.Errorf("invalid capture bounds")
@@ -201,30 +250,23 @@ func captureDisplay(ctx context.Context, displayID string, display, intersection
 	if deadline, ok := ctx.Deadline(); ok {
 		timeout = max(1, int(time.Until(deadline)/time.Millisecond))
 	}
-	var data unsafe.Pointer
-	var n C.size_t
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := vision.Validate(intersection); err != nil {
+		return nil, err
+	}
+	im := image.NewRGBA(image.Rect(0, 0, intersection.Dx(), intersection.Dy()))
 	var message *C.char
-	ok := C.cv_capture(C.uint32_t(id), captureRect(display), captureRect(intersection), C.int(timeout), &data, &n, &message)
+	ok := C.cv_capture(C.uint32_t(id), captureRect(display), captureRect(intersection), C.int(timeout),
+		(*C.uchar)(unsafe.Pointer(&im.Pix[0])), C.size_t(len(im.Pix)), &message)
 	if message != nil {
 		reason := C.GoString(message)
 		C.free(unsafe.Pointer(message))
 		return nil, fmt.Errorf("%s", reason)
 	}
-	if ok == 0 || data == nil {
+	if ok == 0 {
 		return nil, fmt.Errorf("native capture failed")
-	}
-	encoded := C.GoBytes(data, C.int(n))
-	C.free(data)
-	cfg, e := png.DecodeConfig(bytes.NewReader(encoded))
-	if e != nil {
-		return nil, e
-	}
-	if cfg.Width != intersection.Dx() || cfg.Height != intersection.Dy() {
-		return nil, fmt.Errorf("regional capture dimensions differ from requested desktop bounds")
-	}
-	im, e := png.Decode(bytes.NewReader(encoded))
-	if e != nil {
-		return nil, e
 	}
 	return im, ctx.Err()
 }
@@ -232,7 +274,7 @@ func (d *Desktop) Execute(ctx context.Context, a platform.Action) (err error) {
 	if e := ctx.Err(); e != nil {
 		return e
 	}
-	state := d.permissionState()
+	state := d.actionPermissions(a.Tool != "window_focus" && a.Tool != "app_launch" && a.Tool != "ui_fill")
 	permissionError := state.InputError()
 	if a.Tool == "window_focus" || a.Tool == "app_launch" || a.Tool == "ui_fill" {
 		permissionError = state.AccessibilityError()

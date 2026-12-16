@@ -1,0 +1,270 @@
+import AppKit
+
+struct Hint: Decodable {
+    let kind: String
+    let x, y: CGFloat
+    var width, height: CGFloat?
+    var label, color: String?
+}
+
+struct PanelWindow: Decodable {
+    let id, app: String
+    let title: String?
+    let on_screen: Bool?
+    var isEditor: Bool {
+        let name = app.lowercased()
+        return name.contains("visual studio code") || name == "code" || name == "vscode"
+    }
+
+    var name: String {
+        let suffix = on_screen == false ? " · вне экрана" : ""
+        if let title = title, !title.isEmpty, title != app {
+            return "\(app) — \(title.prefix(54))\(title.count > 54 ? "…" : "")\(suffix)"
+        }
+        return app + suffix
+    }
+}
+
+enum ScreenRequest {
+    case inventory, editorStatus, editorView, desktop, none
+
+    static func parse(_ raw: String) -> ScreenRequest {
+        let text = raw.lowercased().replacingOccurrences(of: "ё", with: "е")
+            .trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        if ["какие окна открыты", "какие у меня открыты окна", "какие окна ты видишь", "что у меня открыто",
+            "список окон", "покажи список окон", "какие приложения открыты", "list windows", "what windows are open"].contains(text) {
+            return .inventory
+        }
+        if ["весь рабочий стол", "всем рабочем столе", "всех мониторах", "все экраны",
+            "whole desktop", "entire desktop", "all displays"].contains(where: text.contains) { return .desktop }
+        if ["vs code", "visual studio code", "vscode", "ви эс код", "вс код", "в с код"].contains(where: text.contains) {
+            if ["запущен", "открыт ли", "видишь ли", "ты видишь", "видишь vs", "is vs code open"].contains(where: text.hasPrefix) {
+                return .editorStatus
+            }
+            if ["покажи", "проверь", "что ", "что в", "посмотри", "прочитай", "смотри", "look at", "what"].contains(where: text.hasPrefix) {
+                return .editorView
+            }
+        }
+        return .none
+    }
+}
+
+// A draft is pure local parsing. Only a final command may use it, and only
+// while both the words and the playback context still match.
+struct CommandIntent {
+    private let words: String
+    private let listening: Bool
+    let media: MediaRequest?
+    let captions: CaptionRequest?
+    let screen: ScreenRequest
+
+    init(_ text: String, listening: Bool) {
+        words = text
+        self.listening = listening
+        media = MediaRequest.parse(text, listening: listening)
+        captions = CaptionRequest.parse(text, listening: listening)
+        screen = ScreenRequest.parse(text)
+    }
+
+    func finalized(_ text: String, listening: Bool) -> CommandIntent {
+        if words == text && self.listening == listening { return self }
+        return CommandIntent(text, listening: listening)
+    }
+}
+
+struct Event: Decodable {
+    let type: String
+    var id, name, text, mode: String?
+    var position: String?
+    var revision: UInt64?
+    var marks: [Hint]?
+    var count, total: Int?
+    var local_ms: Int?
+    var preview_id: UInt64?
+    var confirm: Bool?
+    var model: String?
+    var models: [String: Bool]?
+    var windows: [PanelWindow]?
+}
+
+// One helper for one interaction history. Frames go directly from Go to
+// Codex, never through an on-disk file or the panel's text renderer.
+final class Session {
+    private let appURL: URL
+    private let executable: String?
+    var receive: (Event) -> Void = { _ in }
+    private var running: Process?
+    private var writer: FileHandle?
+    private var ready = false
+    private var pending = [Data]()
+    private let sendQueue = DispatchQueue(label: "vision.input")
+    private(set) var guide = true
+
+    var pid: pid_t? { running?.processIdentifier }
+    var connected: Bool { running != nil }
+
+    init(appURL: URL = Bundle.main.bundleURL, executable: String? = nil) {
+        self.appURL = appURL
+        self.executable = executable
+    }
+
+    static let project = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
+    static var config: String? {
+        if let configured = ProcessInfo.processInfo.environment["CODEX_VISION_CONFIG"], !configured.isEmpty {
+            return configured
+        }
+        for file in ["config.json", "configs/config.macos.local.json"] {
+            let path = project.appendingPathComponent(file).path
+            if FileManager.default.isReadableFile(atPath: path) { return path }
+        }
+        return nil
+    }
+
+    static var cli: String? {
+        let env = ProcessInfo.processInfo.environment
+        let paths = [env["CODEX_VISION_CLI"], Bundle.main.object(forInfoDictionaryKey: "VisionCLI") as? String,
+                     "/opt/homebrew/bin/codex", "/usr/local/bin/codex", "/Applications/Codex.app/Contents/Resources/codex"]
+        return paths.compactMap { $0 }.first { $0.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    @discardableResult
+    func start(guide: Bool, mock: Bool = false) -> Bool {
+        guard running == nil else { return true }
+        self.guide = guide
+        let task = Process(), input = Pipe(), output = Pipe()
+        task.executableURL = appURL.appendingPathComponent("Contents/Helpers/vision-session")
+        task.currentDirectoryURL = appURL.deletingLastPathComponent().deletingLastPathComponent()
+        var args = ["--codex", executable ?? Session.cli ?? ""]
+        if mock { args.append("--mock") }
+        if !guide { args.append("--assist") }
+        if !mock, let config = Session.config { args += ["--config", config] }
+        task.arguments = args
+        task.standardInput = input
+        task.standardOutput = output
+        task.standardError = FileHandle.nullDevice
+        do {
+            try task.run()
+        } catch {
+            receive(Event(type: "fatal", text: "Помощник не запустился. Пересоберите Codex Vision.app."))
+            return false
+        }
+        running = task
+        writer = input.fileHandleForWriting
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let reader = output.fileHandleForReading
+            var buffer = Data()
+            let decoder = JSONDecoder()
+            while true {
+                let part = reader.availableData
+                if part.isEmpty { break }
+                buffer.append(part)
+                if buffer.count > 2_097_152 { break }
+                while let newline = buffer.firstIndex(of: 10) {
+                    let line = buffer.prefix(upTo: newline)
+                    if let event = try? decoder.decode(Event.self, from: line) {
+                        DispatchQueue.main.async { self?.accept(event, from: task) }
+                    }
+                    buffer.removeSubrange(...newline)
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self = self, self.running === task else { return }
+                self.close()
+                self.receive(Event(type: "fatal", text: "Соединение с Codex закрыто. Отправьте новую команду для подключения."))
+            }
+        }
+        return true
+    }
+
+    private func accept(_ event: Event, from task: Process) {
+        guard running === task else { return }
+        if event.type == "local_ready" || event.type == "ready" {
+            ready = true
+            for data in pending { send(data) }
+            pending.removeAll()
+        } else if event.type == "fatal" {
+            close()
+        }
+        receive(event)
+    }
+
+    private func send(_ line: Data) {
+        guard let sink = writer else { return }
+        sendQueue.async { try? sink.write(contentsOf: line) }
+    }
+
+    func listWindows() {
+        let line = Data("{\"type\":\"windows\"}\n".utf8)
+        if ready { send(line) } else { pending.append(line) }
+    }
+
+    func startLive() {
+        let line = Data("{\"type\":\"live_start\",\"scope\":\"desktop\"}\n".utf8)
+        if ready { send(line) } else { pending.append(line) }
+    }
+
+    func submit(_ text: String, speed: String, feed: Bool, quick: Bool, model: String, priority: Bool,
+                scope: String = "", live: Bool = false, audio: PlaybackTranscript? = nil,
+                panel: CaptionState? = nil) {
+        var command: [String: Any] = ["type": "submit", "text": text, "speed": speed, "feed": feed, "quick": quick,
+                                     "model": model, "priority": priority, "scope": scope, "live": live]
+        if let audio = audio { command["audio"] = audio.payload }
+        if let panel = panel { command["panel"] = panel.payload }
+        guard var data = try? JSONSerialization.data(withJSONObject: command), data.count < 65534 else {
+            receive(Event(type: "error", text: "Слишком длинная команда. Сократите текст."))
+            return
+        }
+        data.append(10)
+        if ready { send(data) }
+        else { pending.append(data) }
+    }
+
+    func updateAudio(_ audio: PlaybackTranscript) {
+        guard ready, guide else { return }
+        let event: [String: Any] = ["type": "audio_update", "audio": audio.payload]
+        guard var data = try? JSONSerialization.data(withJSONObject: event), data.count < 65534 else { return }
+        data.append(10)
+        send(data)
+    }
+
+    func stopAudio() {
+        if ready { send(Data("{\"type\":\"audio_off\"}\n".utf8)) }
+    }
+
+    func captionResult(id: String, result: String) {
+        let reply = ["type": "caption_result", "caption_id": id, "caption_result": result]
+        guard ready, var line = try? JSONSerialization.data(withJSONObject: reply) else { return }
+        line.append(10)
+        send(line)
+    }
+
+    func preview(_ phrase: String, id: UInt64) {
+        guard ready, phrase.utf8.count <= 400 else { return }
+        let command: [String: Any] = ["type": "preview", "text": phrase, "preview_id": id]
+        guard var data = try? JSONSerialization.data(withJSONObject: command) else { return }
+        data.append(10)
+        send(data)
+    }
+
+    func stop(keepLive: Bool = false) {
+        pending.removeAll()
+        if ready { send(Data((keepLive ? "{\"type\":\"cancel_task\"}\n" : "{\"type\":\"stop\"}\n").utf8)) }
+        else { close(); receive(Event(type: "stopped")) }
+    }
+
+    func hold() {
+        let line = Data("{\"type\":\"hold\"}\n".utf8)
+        if ready { send(line) } else if !pending.isEmpty { pending.append(line) }
+    }
+
+    func close() {
+        let old = running
+        running = nil
+        ready = false
+        pending.removeAll()
+        if let sink = writer { sendQueue.async { try? sink.close() } }
+        writer = nil
+        // EOF cancels Go contexts before the helper releases any held input.
+        if let old = old, old.isRunning { old.terminate() }
+    }
+}

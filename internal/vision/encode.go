@@ -39,9 +39,27 @@ func Encode(ctx context.Context, src image.Image, format string, quality, maxWid
 		nw := maxWidth
 		nh := max(1, h*nw/w)
 		dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
+		// Native display captures are RGBA. Avoid allocating an interface
+		// value per pixel and reuse the exact same nearest-neighbor offsets.
+		rgba, native := src.(*image.RGBA)
+		var columns []int
+		if native {
+			columns = make([]int, nw)
+			for x := range columns {
+				columns[x] = 4 * (x * w / nw)
+			}
+		}
 		for y := 0; y < nh; y++ {
 			if e := ctx.Err(); e != nil {
 				return nil, "", 0, 0, e
+			}
+			if native {
+				row := rgba.Pix[(y*h/nh)*rgba.Stride:]
+				out := dst.Pix[y*dst.Stride:]
+				for x, offset := range columns {
+					copy(out[4*x:4*x+4], row[offset:offset+4])
+				}
+				continue
 			}
 			for x := 0; x < nw; x++ {
 				dst.Set(x, y, src.At(b.Min.X+x*w/nw, b.Min.Y+y*h/nh))

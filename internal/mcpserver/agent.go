@@ -125,6 +125,12 @@ func (v *Service) desktopObserve(ctx context.Context, a DesktopObserveArgs) (*mc
 	if err != nil {
 		return nil, err
 	}
+	if v.ForegroundCapture {
+		// A new window or a resized window cannot reuse the old capture.
+		// Always give a fresh, self-contained view for explicit observations.
+		v.Observer.Stop()
+		a.CaptureRegion, a.Region, a.ID = nil, nil, ""
+	}
 	region := w.Bounds
 	var readyRegion *platform.Rect
 	status := v.Observer.Status()
@@ -184,7 +190,15 @@ func (v *Service) desktopObserve(ctx context.Context, a DesktopObserveArgs) (*mc
 	if status.State != "running" {
 		err = v.withLocalRead(ctx, func() error {
 			var e error
-			out, e = v.startObservation(ctx, ObserveStartArgs{Mode: a.Mode, Region: a.CaptureRegion, WindowID: w.ID, WatchRegion: &region, Preview: &a.Preview, IntervalMS: a.IntervalMS, MinDeliveryMS: a.MinDeliveryMS})
+			options := ObserveStartArgs{Mode: a.Mode, Region: a.CaptureRegion, WindowID: w.ID, WatchRegion: &region, Preview: &a.Preview, IntervalMS: a.IntervalMS, MinDeliveryMS: a.MinDeliveryMS}
+			if v.ForegroundCapture {
+				options.Region = &region
+				options.Mode, options.Preview = "task", ptr(false)
+				options.Regions, options.Diagnostics = ptr(false), ptr(false)
+				options.ModelMaxWidth, options.StabilityMS = ptr(1280), ptr(120)
+				options.IdleIntervalMS = 750
+			}
+			out, e = v.startObservation(ctx, options)
 			return e
 		})
 	} else {
@@ -474,6 +488,9 @@ func (v *Service) desktopAct(ctx context.Context, a DesktopActArgs) (*mcp.CallTo
 	}
 	if usesCoordinates && state.Sequence != view.ObservedSequence {
 		return nil, fmt.Errorf("stale view: significant visual state changed before coordinate input")
+	}
+	if v.ForegroundCapture && usesCoordinates && view.ImageBounds != view.Region && a.Coordinates != "image" {
+		return nil, fmt.Errorf("a detail view requires coordinates=image or a new full desktop_observe")
 	}
 	steps := append([]DesktopStep(nil), a.Steps...)
 	refs := map[int]platform.UIControl{}

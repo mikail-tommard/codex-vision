@@ -1,0 +1,84 @@
+// Feed synthesized speech through the panel's real streaming decoder.
+// This executable never requests permission or opens an audio input device.
+import AVFoundation
+import Foundation
+
+let contents = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+let samples = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
+guard OfflineSpeech.available("ru-RU", contents: contents) else { fatalError("offline model missing") }
+let model = try OfflineSpeech(contents: contents)
+let voice = Voice()
+var stream: SpeechStream?
+var rate = 0.0
+var phrases = [String]()
+var preview = ""
+voice.onText = { preview = $0 }
+voice.onPhrase = { phrases.append($0) }
+voice.onStop = { phrases.append("стоп") }
+
+for name in ["center", "button", "scroll", "stop", "figma", "figma-slow", "figma-more", "film", "subtitles"] {
+    let source = try AVAudioFile(forReading: samples.appendingPathComponent(name + ".aiff"))
+    if stream == nil {
+        rate = source.processingFormat.sampleRate
+        stream = try model.stream(rate: rate, rapid: true)
+    }
+    guard source.processingFormat.sampleRate == rate else { fatalError("sample rate changed") }
+    let buf = AVAudioPCMBuffer(pcmFormat: source.processingFormat, frameCapacity: 1024)!
+    let started = ProcessInfo.processInfo.systemUptime
+    func feed(_ pcm: [Int16], level: CGFloat) throws {
+        if let update = try stream!.process(pcm, level: level, command: true) { voice.receiveOffline(update) }
+    }
+    while source.framePosition < source.length {
+        try source.read(into: buf)
+        guard let input = buf.floatChannelData?[0], buf.frameLength > 0 else { break }
+        let count = Int(buf.frameLength)
+        try feed(SpeechStream.samples(input, count: count), level: Voice.level(input, count: count))
+    }
+    for _ in 0...Int(rate / 1024) {
+        try feed([Int16](repeating: 0, count: 1024), level: 0)
+    }
+    let seconds = ProcessInfo.processInfo.systemUptime - started
+    print("\(name), \(Double(source.length)/rate)s audio in \(seconds)s, \(phrases.last ?? "empty")")
+}
+guard phrases.count == 9, phrases[0].hasPrefix("покажи центр"), phrases[0].hasSuffix("окна"),
+      phrases[1] == "покажи кнопку поиск", phrases[2] == "прокрути вниз",
+      phrases[3] == "стоп", phrases[4] == "перейди на Figma", phrases[5] == phrases[4],
+      phrases[6].hasPrefix("перейди на Figma "), phrases[6].hasSuffix("покажи слои"),
+      phrases[7] == "перейди к фильму", phrases[8] == "добавь субтитры к фильму"
+else { fputs("Unexpected speech decoding \(phrases)\n", stderr); exit(1) }
+
+func checkCommand(_ input: String, _ expected: String) {
+    let before = phrases.count
+    voice.receiveOffline(.init(text: input, complete: false))
+    guard preview == expected, phrases.count == before else { fatalError("Bad preview for \(input): \(preview)") }
+    voice.receiveOffline(.init(text: input, complete: true))
+    guard phrases.count == before + 1, phrases.last == expected else { fatalError("Bad command for \(input)") }
+}
+checkCommand("Перейди на Фильму", "Перейди на Figma")
+checkCommand("Открой фильму, пожалуйста!", "Открой Figma, пожалуйста!")
+checkCommand("Переключись на окно фильмы", "Переключись на окно Figma")
+checkCommand("Можешь перейти в Фигму?", "Можешь перейти в Figma?")
+checkCommand("зайди в приложение фильма", "зайди в приложение Figma")
+checkCommand("давай вернёмся фигу", "давай вернёмся Figma")
+checkCommand("перейди на фиг мою покажи слои", "перейди на Figma покажи слои")
+checkCommand("перейди на визуал студио код", "перейди на VS Code")
+voice.receiveOffline(.init(text: "перейди на фильму пожалуйста", complete: false))
+voice.receiveOffline(.init(text: "перейди на мы пожалуйста", complete: true))
+guard phrases.last == "перейди на Figma пожалуйста" else { fatalError("Lost application at endpoint") }
+voice.receiveOffline(.init(text: "перейди на мы пожалуйста", complete: true))
+guard phrases.last == "перейди на мы пожалуйста" else { fatalError("Leaked previous app into a new request") }
+voice.receiveOffline(.init(text: "перейди на фильму", complete: false))
+voice.receiveOffline(.init(text: "перейди на фильм", complete: true))
+guard phrases.last == "перейди на фильм" else { fatalError("Ignored movie correction") }
+for literal in ["перейди к фильму", "перейди на фильм", "открой фильм", "покажи фильмы",
+                "перейди на вкладку фильмы", "перейди на вкладку с фильмом", "перейди на страницу фильма",
+                "покажи окно фильма", "открой окно фильма", "найди фильму замену", "покажи фигу",
+                "переключись на окно фильма", "перейди на фильмы покажи субтитры", "вредина фильмы",
+                "добавь субтитры к фильму", "продолжай перевод по фильму", "открой «Фильму»",
+                "напечатай перейди на фильму", "не переходи на фильму", "перейди на фильму.ру",
+                "перейди на фирму", "перейди на Figma", "перейди на фильмус"] {
+    checkCommand(literal, literal)
+}
+voice.language = "en-US"
+checkCommand("перейди на фильму", "перейди на фильму")
+print("Russian offline speech fixture passed")

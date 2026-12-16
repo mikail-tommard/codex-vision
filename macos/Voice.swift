@@ -1,0 +1,371 @@
+import AppKit
+import AVFoundation
+import Speech
+
+// Require both a stable transcription and a quiet microphone. The delay
+// starts with the end of audible speech, not a late recognition callback.
+struct Endpoint {
+    var changed = 0.0
+    var heard = 0.0
+    var fast = false
+    mutating func sample(_ level: CGFloat, now: Double) {
+        if level > 0.10 { heard = now }
+    }
+    func ready(_ now: Double, shortQuery: Bool = false) -> Bool {
+        let quiet = fast ? (shortQuery ? 0.28 : 0.38) : 0.62
+        let stable = fast ? 0.25 : 0.40
+        return changed > 0 && now - changed >= stable && now - heard >= quiet
+    }
+}
+
+// The small Russian model lacks the inflected forms of Figma. Match only
+// the app slot of a spoken request, keeping the verb and any follow-up intact.
+enum SpokenAppNames {
+    static let hints = ["Figma", "Фигма", "Фигму", "Фигме", "Фигмы", "VS Code", "Visual Studio Code"]
+
+    private static let target = try! NSRegularExpression(pattern: #"""
+        ^\s*(?:(?:эй|кодекс|codex|ну|а|теперь|давай(?:те)?|пожалуйста|можешь|можете)[\s,]+)*
+        (?<action>перейди(?:те)?|перейти|перейд[её]м|переключи(?:сь|те(?:сь)?|ться)?|
+            зайди(?:те)?|зайти|вернись|верн[её]мся|вернуться|открой(?:те)?|открыть|
+            запусти(?:те)?|запустить|покажи(?:те)?|найди(?:те)?|выбери(?:те)?)
+        (?:[\s,]+(?:мне|нас|меня|пожалуйста|сейчас|обратно|снова))*[\s,]+
+        (?:(?:в|во|на)\s+)?(?:(?<kind>приложение|программу|редактор|окно|вкладку)\s+)?
+        (?<name>фигм[ауые]|фигмой|фиг\s+(?:му|ма|мы|ме|мо|мою|мой|мои)|фигу|фильм[уаые]|
+            ма|мы|му|ви\s+эс\s+код|визуал\s+студи[оя]\s+код)
+        (?=$|[\s,!?…]|\.(?:\s|$))
+        """#, options: [.caseInsensitive, .allowCommentsAndWhitespace])
+
+    static func correct(_ text: String, language: String, preview: String = "") -> String {
+        guard language == "ru-RU",
+              let match = target.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let range = Range(match.range(withName: "name"), in: text) else { return text }
+        func group(_ key: String) -> String {
+            Range(match.range(withName: key), in: text).map { text[$0].lowercased() } ?? ""
+        }
+        let name = text[range].lowercased()
+        if name.hasPrefix("ви") { return text.replacingCharacters(in: range, with: "VS Code") }
+        let corrected = text.replacingCharacters(in: range, with: "Figma")
+        switch name {
+        case "мы", "ма", "му":
+            // Sometimes Vosk drops «фиг» from «фиг мы» at the final boundary.
+            // Never infer an action or recover words from another sentence.
+            return corrected == preview ? corrected : text
+        case "фильма", "фильмы", "фильме":
+            let kind = group("kind")
+            guard ["приложение", "программу", "редактор"].contains(kind)
+                || (kind == "окно" && name == "фильмы") else { return text }
+        case "фигу", "фильму":
+            if ["покаж", "найд", "выбер"].contains(where: group("action").hasPrefix) {
+                let rest = text[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+                guard name == "фильму", rest.isEmpty || rest.lowercased() == "пожалуйста" else { return text }
+            }
+        default: break
+        }
+        return corrected
+    }
+}
+
+// Speech authorization and audio capture start only on a microphone gesture.
+// The local helper receives text for previews and completed commands. Audio
+// buffers stay in the speech recognizer. Apple service requires separate opt-in.
+final class Voice {
+    var onText: (String) -> Void = { _ in }
+    var onPhrase: (String) -> Void = { _ in }
+    var onStop: () -> Void = {}
+    var onProblem: (String) -> Void = { _ in }
+    var onLevel: (CGFloat) -> Void = { _ in }
+    var onListening: (Bool) -> Void = { _ in }
+    var onPreparing: () -> Void = {}
+    var onDictation: (SpeechStream.Update) -> Void = { _ in }
+    var onDictationEnd: () -> Void = {}
+    private(set) var dictating = false
+    // Accessed only on the decoder queue. Limit the length of continuous
+    // dictation without cutting ordinary spoken commands into pieces.
+    private var splitDictation = false
+    var language = "ru-RU"
+    var allowAppleService = false
+    var rapid = false
+    private var endpoint = Endpoint()
+
+    private let engine = AVAudioEngine()
+    private let decodeQueue = DispatchQueue(label: "vision.voice.offline", qos: .userInitiated)
+    private var local: (language: String, model: OfflineSpeech)?
+    private var recognition: SFSpeechRecognitionTask?
+    private var audio: SFSpeechAudioBufferRecognitionRequest?
+    private var recognizer: SFSpeechRecognizer?
+    private var installed = false
+    private var generation = 0
+    private var silence: Timer?
+    private var idle: Timer?
+    private var phrase = ""
+    private(set) var listening = false
+    private(set) var requested = false
+
+    static var microphoneAccess: String {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: return "есть"
+        case .notDetermined: return "ещё не запрашивался"
+        default: return "не выдан"
+        }
+    }
+
+    static func isStop(_ phrase: String) -> Bool {
+        let words = phrase.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        return ["стоп", "остановись", "останови выполнение", "отмени задачу", "stop", "stop now", "cancel task"].contains(words)
+    }
+
+    func startDictation() {
+        guard !dictating else { return }
+        guard OfflineSpeech.available(language) else {
+            onProblem("Для субтитров с микрофона выберите русский или английский с локальной моделью.")
+            return
+        }
+        // Keep the tap running when switching from a spoken command. Do
+        // not lose the words immediately after the command or send them on.
+        dictating = true
+        decodeQueue.async { [weak self] in self?.splitDictation = true }
+        if !requested { start() }
+    }
+
+    // Route before stop-word detection, previews or submission to Codex.
+    // The dictation microphone is a text source, never a command channel.
+    func receiveOffline(_ update: SpeechStream.Update) {
+        if dictating {
+            onDictation(update)
+        } else if Self.isStop(update.text) {
+            stop()
+            onStop()
+        } else {
+            let text = SpokenAppNames.correct(update.text, language: language, preview: phrase)
+            phrase = update.complete ? "" : text
+            if update.complete && !text.isEmpty { onPhrase(text) }
+            else { onText(text) }
+        }
+    }
+
+    func start() {
+        guard !requested else { return }
+        requested = true
+        generation += 1
+        let token = generation
+        AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+            DispatchQueue.main.async {
+                guard let self = self, self.generation == token else { return }
+                guard granted else { self.fail("Разрешите микрофон для Codex Vision в настройках конфиденциальности macOS."); return }
+                if OfflineSpeech.available(self.language) {
+                    self.startOffline(token)
+                    return
+                }
+                SFSpeechRecognizer.requestAuthorization { [weak self] status in
+                    DispatchQueue.main.async {
+                        guard let self = self, self.generation == token else { return }
+                        guard status == .authorized else { self.fail("Разрешите распознавание речи в настройках конфиденциальности macOS."); return }
+                        self.begin()
+                    }
+                }
+            }
+        }
+    }
+
+    private func startOffline(_ token: Int) {
+        onPreparing()
+        let node = engine.inputNode
+        let format = node.outputFormat(forBus: 0)
+        guard format.channelCount > 0, format.sampleRate >= 16000, format.commonFormat == .pcmFormatFloat32 else {
+            fail("Выберите микрофон с частотой от 16 кГц в настройках звука.")
+            return
+        }
+        let selected = language, loaded = local?.language == language ? local?.model : nil, fast = rapid
+        decodeQueue.async { [weak self] in
+            do {
+                let model = try loaded ?? OfflineSpeech(language: selected)
+                let stream = try model.stream(rate: format.sampleRate, rapid: fast)
+                DispatchQueue.main.async {
+                    guard let self = self, self.generation == token, self.requested else { return }
+                    self.local = (selected, model)
+                    self.startMicrophone(node, format: format, token: token, stream: stream, request: nil)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    guard let self = self, self.generation == token else { return }
+                    self.fail("Не удалось запустить локальное распознавание. Проверьте сборку и микрофон.")
+                }
+            }
+        }
+    }
+
+    private func begin() {
+        guard requested else { return }
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: language)), recognizer.isAvailable else {
+            fail("Распознавание речи сейчас недоступно. Проверьте язык и диктовку macOS.")
+            return
+        }
+        guard recognizer.supportsOnDeviceRecognition || allowAppleService else {
+            fail("Для этого языка нет локального распознавания. Выберите другой язык или разрешите сервис Apple в меню панели.")
+            return
+        }
+        self.recognizer = recognizer
+        endpoint = Endpoint(fast: rapid)
+        generation += 1
+        let token = generation
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.requiresOnDeviceRecognition = !allowAppleService
+        request.taskHint = .dictation
+        if language == "ru-RU" { request.contextualStrings = SpokenAppNames.hints }
+        audio = request
+        let node = engine.inputNode
+        let format = node.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            fail("Не найден микрофон. Проверьте устройство ввода звука.")
+            return
+        }
+        startMicrophone(node, format: format, token: token, stream: nil, request: request)
+        guard listening, generation == token else { return }
+        recognition = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            DispatchQueue.main.async {
+                guard let self = self, self.generation == token else { return }
+                if let result = result {
+                    let raw = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let text = SpokenAppNames.correct(raw, language: self.language)
+                    if Self.isStop(text) {
+                        self.stop()
+                        self.onStop()
+                        return
+                    }
+                    if !text.isEmpty, text != self.phrase {
+                        self.phrase = text
+                        self.onText(text)
+                        self.endpoint.changed = ProcessInfo.processInfo.systemUptime
+                        if self.silence?.isValid != true {
+                            self.silence = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] timer in
+                                guard let self = self, self.generation == token else { timer.invalidate(); return }
+                                if self.endpoint.ready(ProcessInfo.processInfo.systemUptime,
+                                                       shortQuery: CommandPause.shortQuery(self.phrase)) { self.finishPhrase() }
+                            }
+                        }
+                    }
+                    if result.isFinal && !text.isEmpty { self.finishPhrase(); return }
+                }
+                if error != nil { self.fail("Не удалось распознать речь. Проверьте диктовку и язык в меню.") }
+            }
+        }
+    }
+
+    static func level(_ samples: UnsafePointer<Float>, count: Int) -> CGFloat {
+        var sum: Float = 0
+        for i in stride(from: 0, to: count, by: 4) { sum += samples[i] * samples[i] }
+        return min(1, CGFloat(sqrt(sum / Float(max(1, count / 4)))) * 11)
+    }
+
+    private func startMicrophone(_ node: AVAudioInputNode, format: AVAudioFormat, token: Int,
+                                 stream: SpeechStream?, request: SFSpeechAudioBufferRecognitionRequest?) {
+        let queue = decodeQueue
+        let slots = DispatchSemaphore(value: 32)
+        node.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+            request?.append(buffer)
+            guard let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
+            let count = Int(buffer.frameLength)
+            let level = Self.level(samples, count: count)
+            DispatchQueue.main.async {
+                guard let self = self, self.generation == token else { return }
+                self.endpoint.sample(level, now: ProcessInfo.processInfo.systemUptime)
+                self.onLevel(level)
+            }
+            guard let stream = stream else { return }
+            guard slots.wait(timeout: .now()) == .success else {
+                DispatchQueue.main.async {
+                    guard let self = self, self.generation == token else { return }
+                    self.fail("Не успеваю распознавать звук. Повторите команду.")
+                }
+                return
+            }
+            let pcm = SpeechStream.samples(samples, count: count)
+            queue.async { [weak self] in
+                defer { slots.signal() }
+                do {
+                    let isCommand = self?.splitDictation == false
+                    guard let update = try stream.process(pcm, level: level, segmentLimit: isCommand ? .infinity : 12,
+                                                          command: isCommand) else { return }
+                    DispatchQueue.main.async {
+                        guard let self = self, self.generation == token else { return }
+                        if update.complete || self.dictating { self.resetIdle(token) }
+                        self.receiveOffline(update)
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        guard let self = self, self.generation == token else { return }
+                        self.fail("Локальная диктовка прервалась. Включите микрофон снова.")
+                    }
+                }
+            }
+        }
+        installed = true
+        do {
+            engine.prepare()
+            try engine.start()
+        } catch {
+            fail("Не удалось открыть микрофон. Проверьте доступ и устройство ввода.")
+            return
+        }
+        listening = true
+        onListening(true)
+        resetIdle(token)
+    }
+
+    private func resetIdle(_ token: Int) {
+        idle?.invalidate()
+        idle = Timer.scheduledTimer(withTimeInterval: 55, repeats: false) { [weak self] _ in
+            guard let self = self, self.generation == token else { return }
+            self.stop()
+            self.onProblem("Микрофон выключен после паузы.")
+        }
+    }
+
+    private func finishPhrase() {
+        let text = phrase
+        guard !text.isEmpty else { return }
+        endSegment()
+        let token = generation
+        onPhrase(text)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            guard let self = self, self.requested, self.generation == token else { return }
+            self.begin()
+        }
+    }
+
+    private func endSegment() {
+        generation += 1
+        idle?.invalidate()
+        silence?.invalidate()
+        if installed {
+            engine.stop()
+            engine.inputNode.removeTap(onBus: 0)
+            installed = false
+        }
+        audio?.endAudio()
+        recognition?.cancel()
+        recognition = nil
+        audio = nil
+        recognizer = nil
+        phrase = ""
+        onLevel(0)
+    }
+
+    func stop() {
+        requested = false
+        endSegment()
+        listening = false
+        if dictating {
+            dictating = false
+            decodeQueue.async { [weak self] in self?.splitDictation = false }
+            onDictationEnd()
+        }
+        onListening(false)
+    }
+
+    private func fail(_ message: String) {
+        stop()
+        onProblem(message)
+    }
+}

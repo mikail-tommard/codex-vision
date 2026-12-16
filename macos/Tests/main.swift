@@ -1,0 +1,668 @@
+// UI fixture. No microphone, global monitor, screen capture or input posting.
+import AppKit
+
+func expect(_ condition: @autoclosure () -> Bool, _ why: String) {
+    if !condition() { fputs("FAIL: \(why)\n", stderr); exit(1) }
+}
+func render(_ view: NSView, _ name: String) {
+    guard CommandLine.arguments.count == 2 else { return }
+    view.layoutSubtreeIfNeeded()
+    view.displayIfNeeded()
+    guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { exit(2) }
+    view.cacheDisplay(in: view.bounds, to: bitmap)
+    let url = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent(name + ".png")
+    try! bitmap.representation(using: .png, properties: [:])!.write(to: url)
+}
+
+expect(Voice.isStop("Стоп!"), "Russian interruption")
+expect(Voice.isStop("Stop now."), "English interruption")
+expect(!Voice.isStop("Найди кнопку Стоп"), "stop as text")
+for phrase in ["Выводи текст с видео", "Выведи текст из видео!", "показывай мне сразу текст на экране",
+               "Включи субтитры", "Пиши всё, что он говорит", "выводи текст с видео в реальном времени", "Show live captions."] {
+    expect(CaptionRequest.parse(phrase, listening: true) == .show, "caption command \(phrase)")
+}
+expect(CaptionRequest.parse("Скрой субтитры", listening: true) == .hide, "caption hide")
+for phrase in ["Выключи перевод", "Скрой текст", "Перестань выводить текст"] {
+    expect(CaptionRequest.parse(phrase, listening: true) == .hide, "quiet audio command")
+}
+expect(CaptionRequest.parse("Просто слушай", listening: false)?.action == .listen, "audio without captions")
+func testCaptionTool() {
+    func state(_ listening: Bool, _ visible: Bool = false) -> CaptionState {
+        CaptionState(revision: 1, listening: listening, visible: visible, language: "en-US",
+                     pair: nil, position: .overVideo, english: true, russian: true, toRussian: true, toEnglish: true)
+    }
+    let ru = CaptionRequest.fromPanelTool(mode: "translate_ru", placement: "over_video")!
+    let en = CaptionRequest.fromPanelTool(mode: "translate_en", placement: "keep")!
+    expect(ru == CaptionRequest(.translate(.toRussian), .overVideo), "wrong overlay mode")
+    expect(state(false).decision(ru, notes: false) == .consent, "starting audio bypassed consent")
+    expect(state(true).decision(ru, notes: false) == .apply, "translation unavailable while listening")
+    expect(state(true).decision(en, notes: false) == .switching, "wrong-language capture")
+    expect(state(true).decision(en, notes: true) == .notes, "silently interrupted recording notes")
+    expect(state(true).decision(CaptionRequest(.microphone), notes: false) == .stale, "model started microphone")
+    expect(state(true).mode == "hidden" && state(true, true).mode == "original", "bad capability snapshot")
+    expect(state(true).decision(CaptionRequest(.move, .top), notes: false) == .stale, "move enabled hidden output")
+    for mode in ["microphone", "notes", "listen", "control", "click", "start_audio"] {
+        expect(CaptionRequest.fromPanelTool(mode: mode, placement: "keep") == nil, "unauthorized tool mode")
+    }
+    for place in CaptionPosition.allCases {
+        expect(CaptionRequest.fromPanelTool(mode: "move", placement: place.toolName) == CaptionRequest(.move, place),
+               "bad position mapping")
+    }
+}
+testCaptionTool()
+expect(CaptionRequest.parse("Выводи текст справа", listening: true) == CaptionRequest(.show, .right),
+       "explicit request for text did not enable captions")
+let mediaRequests: [(String, MediaRequest)] = [
+    ("Слушай текст и делай для меня заметки", .startNotes),
+    ("Слушай видео и делай заметки", .startNotes),
+    ("Веди конспект", .startNotes), ("Сохрани заметки", .finishNotes),
+    ("Сделай конспект за последнюю минуту", .summarize),
+    ("Проверь слова автора", .check), ("Дай ссылку", .followupSources),
+    ("Это правда? Дай ссылку", .sources), ("Проверь факты по источникам", .sources)
+]
+for (text, request) in mediaRequests {
+    expect(MediaRequest.parse(text, listening: true) == request, "media command " + text)
+    expect(CaptionRequest.parse(text, listening: true) == nil, "analysis must not start subtitles")
+}
+for text in ["Не делай заметки", "Что значит это правда", "Покажи видео", "О чём сейчас говорят",
+             "Слушай и не делай заметки", "Проверь сервер", "Он говорит сделай заметки",
+             "Это правда?", "Правда ли то, что он сказал?", "Он прав?", "Что ты слышишь?", "Is that true?"] {
+    expect(MediaRequest.parse(text, listening: true) == nil, "unrelated command " + text)
+}
+expect(MediaRequest.parse("Это правда?", listening: false) == nil, "screen question routed to inactive audio")
+
+func testNotes() throws {
+    // No real documents or Codex account. Hold replies to exercise ordering,
+    // cancellation, draft corrections and a delayed final summary.
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("vision-notes-" + UUID().uuidString)
+    var jobs = [(PlaybackTranscript, (String?) -> Void)]()
+    let notes = MediaNotes(directory: folder) { jobs.append(($0, $1)) }
+    var feed = PlaybackTranscript(language: "en-US")
+    feed.append("unrelated private words", complete: false, now: 1)
+    notes.receive(feed)
+    expect(notes.location == nil && jobs.isEmpty && !FileManager.default.fileExists(atPath: folder.path), "unsolicited notes")
+    notes.begin(feed)
+    expect(notes.recording && notes.location != nil, "did not create notes")
+    let url = notes.location!
+    let permissions = try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber
+    expect(permissions?.intValue == 0o600, "notes are not private")
+    feed.append("unrelated private words before command", complete: true, now: 2)
+    feed.append("wrong guess", complete: false, now: 3)
+    notes.receive(feed)
+    notes.flush()
+    expect(jobs.isEmpty, "pre-command or draft text was sent")
+    feed.append("new final statement", complete: true, now: 4)
+    notes.receive(feed)
+    notes.receive(feed)
+    notes.flush()
+    expect(jobs.count == 1 && jobs[0].0.readable == "new final statement", "duplicate or stale text")
+    feed.append("unfinished", complete: false, now: 5)
+    notes.receive(feed)
+    notes.finish()
+    expect(!notes.recording && notes.saving && jobs.count == 1, "overlapping notes requests")
+    jobs[0].1("- Пункт один")
+    expect(jobs.count == 2 && jobs[1].0.lines.first?.draft == true, "lost final draft")
+    jobs[1].1("- Пункт два")
+    let saved = try String(contentsOf: url)
+    expect(!notes.saving && saved.contains("- Пункт один\n\n- Пункт два") &&
+           !saved.contains("private") && !saved.contains("unfinished"), "bad note content")
+    notes.begin(feed, once: true)
+    expect(notes.location != url && notes.saving && jobs.count == 3, "one-shot note isolation")
+    notes.closeLocally()
+    jobs[2].1("late answer")
+    let copy = try String(contentsOf: notes.location!)
+    expect(!copy.contains("late answer") && copy.contains("без обработки Codex") &&
+           !notes.recording && !notes.saving, "late result or missing local fallback")
+}
+try testNotes()
+
+func testStableTranslation() {
+    var input = PlaybackTranscript(language: "en-US")
+    var phrase = TranslatedPhrase()
+    input.append("we can go", complete: false, now: 1)
+    phrase.receive("мы можем пойти", for: input.lines[0])
+    expect(phrase.visible.isEmpty, "displayed first draft")
+    input.append("we can go to the park", complete: false, now: 2)
+    phrase.receive("мы можем пойти в парк", for: input.lines[0])
+    expect(phrase.visible == "мы можем пойти", "agreement prefix")
+    input.append("we can go to the park today", complete: true, now: 3)
+    phrase.receive("мы можем пойти в парк сегодня", for: input.lines[0])
+    expect(phrase.finished && !phrase.needs(input.lines[0]), "committed translation restarted")
+    var opening = TranslatedPhrase()
+    var source = PlaybackTranscript(language: "en-US")
+    source.append("The weather is", complete: false, now: 1)
+    opening.receive("Погода такая", for: source.lines[0])
+    source.append("The weather is beautiful today and we can", complete: false, now: 2)
+    opening.receive("Погода сегодня прекрасна, и мы можем", for: source.lines[0])
+    expect(opening.visible == "Погода сегодня прекрасна,", "delayed a stable clause for another full ASR chunk")
+    var pages = TranslationPages(), output = PlaybackTranscript(language: "ru-RU")
+    output.append("мы можем пойти", complete: false, now: 1)
+    pages.receive(output)
+    expect(pages.next { _ in true } == "мы можем пойти…", "first words missing")
+    output.append(phrase.visible, complete: true, now: 2)
+    output.append("весь следующий текст", complete: true, now: 3)
+    pages.receive(output)
+    pages.receive(output)
+    var shown = [String]()
+    while let page = pages.next(fits: { $0.count <= 12 }) { shown.append(page.replacingOccurrences(of: "…", with: "")) }
+    expect(shown.joined(separator: " ") == "в парк сегодня весь следующий текст", "lost or repeated page")
+    var stream = VideoPhrases()
+    let words = (0..<81).map { "word\($0)" }.joined(separator: " ")
+    var final = stream.receive(.init(text: words, complete: false)).filter(\.complete)
+    final += stream.receive(.init(text: words, complete: true)).filter(\.complete)
+    expect(final.map(\.text).joined(separator: " ") == words, "split in the middle of continuous speech")
+    let first = stream.receive(.init(text: "First sentence. A draft", complete: false))
+    let second = stream.receive(.init(text: "First sentence. A revised phrase.", complete: true))
+    expect(first.count == 2 && first[0].complete && !first[1].complete && second.count == 1 &&
+           second[0].text == "A revised phrase.", "replayed a sentence after a revised draft")
+}
+testStableTranslation()
+let routing: [(String, CaptionRequest)] = [
+    ("Выводи субтитры под видео", CaptionRequest(.show, .video)),
+    ("Субтитры под видео", CaptionRequest(.show, .video)),
+    ("Выводи перевод видео", CaptionRequest(.translate(.toRussian))),
+    ("Выводи перевод под видео", CaptionRequest(.translate(.toRussian), .video)),
+    ("Выводи перевод поверх видео", CaptionRequest(.translate(.toRussian), .overVideo)),
+    ("Переводи видео с русского на английский вверху справа", CaptionRequest(.translate(.toEnglish), .topRight)),
+    ("Выводи всё, что я говорю, в реальном времени", CaptionRequest(.microphone)),
+    ("Выводить то, что я диктую в правом нижнем углу экрана", CaptionRequest(.microphone, .bottomRight)),
+    ("Выводи мою речь слева сверху", CaptionRequest(.microphone, .topLeft)),
+    ("Выводи в правом нижнем углу", CaptionRequest(.move, .bottomRight)),
+    ("Перемести субтитры вправо", CaptionRequest(.move, .right)),
+    ("Перемести текст у курсора", CaptionRequest(.move, .cursor)),
+    ("Выводи там, где курсор", CaptionRequest(.move, .cursor)),
+    ("Покажи ответ внизу слева", CaptionRequest(.moveReply, .bottomLeft)),
+    ("Покажи оригинал", CaptionRequest(.original))
+]
+for (words, expected) in routing {
+    expect(CaptionRequest.parse(words, listening: false) == expected, "wrong caption routing for " + words)
+}
+for words in ["Кликни в правом нижнем углу", "Не выводи всё, что я говорю", "Переведи последнюю фразу видео",
+              "Что значит выводи перевод видео?", "Прочитай сообщение внизу слева"] {
+    expect(CaptionRequest.parse(words, listening: true) == nil, "intercepted unrelated request " + words)
+}
+var dictated = DictationTranscript(language: "ru-RU")
+_ = dictated.receive("это моя речь", complete: true, now: 1)
+_ = dictated.receive("выводи", complete: false, now: 2)
+expect(dictated.receive("выводи в правом нижнем углу", complete: true, now: 3) == .bottomRight &&
+       dictated.text.readable == "это моя речь", "position command leaked into mic transcript")
+for word in ["стоп", "открой приложение", "перейди на фильму", "выводи перевод видео", "скрой субтитры"] {
+    expect(dictated.receive(word, complete: true, now: 4) == nil && dictated.text.lines.last?.text == word,
+           "dictated text became a command")
+}
+dictated.expire(now: 65)
+expect(dictated.text.lines.isEmpty, "old microphone words retained")
+let otherDisplay = NSRect(x: -1600, y: 900, width: 1600, height: 900)
+let captionSize = NSSize(width: 440, height: 68)
+var anchor = SubtitleAnchor(position: .video, screen: otherDisplay, pointer: NSPoint(x: -35, y: 905))
+anchor.player = NSRect(x: -1400, y: 1200, width: 1000, height: 540)
+let below = anchor.frame(for: captionSize, avoiding: .zero)
+expect(below.maxY == 1192 && below.midX == -900, "outside the player on a second monitor")
+anchor.position = .overVideo
+let inside = anchor.frame(for: captionSize, avoiding: .zero)
+expect(anchor.player!.contains(inside) && inside.midX == -900 && inside.minY > 1200, "over video must stay inside")
+anchor.position = .video
+anchor.player = otherDisplay
+let full = anchor.frame(for: captionSize, avoiding: .zero)
+expect(full.minY == 972 && full.midX == -800, "full screen playback controls")
+for place in CaptionPosition.allCases {
+    anchor.position = place
+    expect(otherDisplay.contains(anchor.frame(for: captionSize, avoiding: .zero)), "offscreen captions")
+}
+expect(CaptionRequest.parse("Покажи расшифровку", listening: true) == .history, "caption history")
+expect(CaptionRequest.parse("Покажи текст", listening: false) == nil, "unrelated text request")
+for question in ["Переведи текст с видео", "Выводи текст с видео и переводи его", "Что значит слово субтитры?", "Не выводи текст с видео",
+                 "Что ты слышишь?", "Ты умеешь синхронно и непрерывно выводить перевод поверх видео?"] {
+    expect(CaptionRequest.parse(question, listening: true) == nil, "stole question \(question)")
+}
+expect(ScreenRequest.parse("Что видно на всём рабочем столе?") == .desktop, "all monitors")
+expect(ScreenRequest.parse("Ты видишь VS Code?") == .editorStatus, "local VS Code status")
+expect(ScreenRequest.parse("Посмотри в VS Code") == .editorView, "explicit editor selection")
+expect(ScreenRequest.parse("Какие окна открыты?") == .inventory, "local inventory")
+expect(ScreenRequest.parse("Что видно в активном окне") == .none, "no implicit scope increase")
+let editor = PanelWindow(id: "123", app: "Visual Studio Code", title: "Test", on_screen: false)
+expect(editor.isEditor && editor.name.contains("вне экрана"), "off-screen editor inventory")
+var speech = Endpoint(changed: 1, heard: 1, fast: true)
+let query = CommandIntent("Выводи перевод под видео", listening: true)
+expect(query.finalized("Выводи перевод под видео", listening: true).captions == CaptionRequest(.translate(.toRussian), .video),
+       "stable speech routing")
+expect(query.finalized("Какие окна открыты?", listening: true).screen == .inventory &&
+       query.finalized("Какие окна открыты?", listening: true).captions == nil, "replaced speech intent")
+let analysis = CommandIntent("Проверь слова автора", listening: true)
+expect(analysis.media == .check && analysis.finalized("Проверь слова автора", listening: false).media == nil, "stale playback routing")
+expect(analysis.finalized("Это правда?", listening: true).media == nil, "ordinary question did not go to Codex")
+expect(CommandPause.shortQuery("Покажи центр окна.") && !CommandPause.shortQuery("покажи центр окна и нажми") &&
+       !CommandPause.shortQuery("нажми таб") && !CommandPause.shortQuery("открой Figma"), "short pause scope")
+expect(speech.ready(1.30, shortQuery: true) && !speech.ready(1.3), "early completion of a stable query")
+expect(!Endpoint(changed: 1, heard: 1, fast: false).ready(1.5, shortQuery: true), "unchanged regular endpoint")
+expect(!speech.ready(1.2) && speech.ready(1.4), "short pause on rapid setting")
+speech.sample(0.6, now: 1.32)
+expect(!speech.ready(1.45), "no cut while speaking")
+speech.changed = 1.75
+expect(!speech.ready(1.9) && speech.ready(2.1), "stable speech result")
+expect(Shortcuts.generatedByHelper(source: 123, helper: 123), "ignore own input")
+expect(!Shortcuts.generatedByHelper(source: 0, helper: 123), "physical input")
+expect(!Shortcuts.generatedByHelper(source: 0, helper: nil), "missing helper")
+var fn = FnGesture()
+expect(!fn.changed(isFn: true, down: true, otherModifiers: false, time: 1), "Fn waits for release")
+expect(fn.changed(isFn: true, down: false, otherModifiers: false, time: 1.15), "Fn tap")
+_ = fn.changed(isFn: true, down: true, otherModifiers: false, time: 2)
+fn.cancel()
+expect(!fn.changed(isFn: true, down: false, otherModifiers: false, time: 2.1), "Fn chord")
+_ = fn.changed(isFn: true, down: true, otherModifiers: true, time: 3)
+expect(!fn.changed(isFn: true, down: false, otherModifiers: false, time: 3.1), "modified Fn")
+_ = fn.changed(isFn: true, down: true, otherModifiers: false, time: 4)
+expect(!fn.changed(isFn: true, down: false, otherModifiers: false, time: 5), "long Fn")
+expect(displayOrigin(NSRect(x: -1600, y: 900, width: 1600, height: 900), primaryTop: 900)
+    == NSPoint(x: -1600, y: -900), "screen coordinates")
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let panel = VisionPanel()
+var command = ""
+var stopped = false
+panel.onSubmit = { command = $0 }
+panel.onStop = { stopped = true }
+panel.show()
+expect(panel.isVisible && panel.sharingType == .none, "visible panel")
+expect((panel.contentView as? NSVisualEffectView)?.maskImage?.size == panel.frame.size, "unmasked rectangular material")
+render(panel.contentView!, "idle")
+panel.desktop = true
+panel.scopeTitle = "Весь рабочий стол"
+render(panel.contentView!, "desktop")
+var endedLive = false
+panel.onEndLive = { endedLive = true }
+panel.live = .starting
+expect(!panel.liveButton.isHidden, "capture indicator at startup")
+render(panel.contentView!, "live-starting")
+panel.live = .running
+expect(panel.field.frame.maxX <= panel.liveButton.frame.minX, "live indicator overlaps field")
+render(panel.contentView!, "live")
+var endedAudio = false
+panel.onEndAudio = { endedAudio = true }
+panel.playback = .starting
+expect(!panel.audioButton.isHidden && panel.field.frame.maxX < panel.audioButton.frame.minX, "speaker indicator")
+panel.playback = .listening
+expect(panel.audioButton.frame.maxX <= panel.liveButton.frame.minX, "audio stop overlaps LIVE")
+render(panel.contentView!, "live-audio")
+var liveCaptions = PlaybackTranscript(language: "ru-RU")
+panel.showCaptions(liveCaptions)
+guard let subtitles = panel.captionCard else { fatalError("caption card missing") }
+expect(subtitles.isVisible && subtitles.sharingType == .none, "visible local captions")
+expect((subtitles.contentView as? NSVisualEffectView)?.maskImage?.size == subtitles.frame.size, "unmasked caption surface")
+render(subtitles.contentView!, "captions-empty")
+liveCaptions.append("сегодня", complete: false, now: 1)
+panel.showCaptions(liveCaptions)
+expect(subtitles.rendered == "сегодня…", "did not show a partial word")
+liveCaptions.append("сегодня мы посмотрим как меняется свет на рассвете", complete: true, now: 2)
+liveCaptions.append("обратите внимание на цвет", complete: false, now: 3)
+panel.showCaptions(liveCaptions)
+expect(subtitles.rendered == liveCaptions.readable && !subtitles.rendered.hasPrefix("сегодня…"), "draft repeated")
+render(subtitles.contentView!, "captions-live")
+panel.busy = true
+panel.listening = true
+for i in 1...8 {
+    liveCaptions.append("строка \(i) погода сегодня прекрасная", complete: true, now: Double(i+3))
+    panel.showCaptions(liveCaptions)
+}
+expect(panel.captionCard === subtitles && subtitles.rendered.hasSuffix("строка 8 погода сегодня прекрасная"),
+       "captions frozen during a model request")
+let captionScroll = subtitles.contentView!.subviews.compactMap { $0 as? NSScrollView }.first!
+expect(captionScroll.documentVisibleRect.maxY >= captionScroll.documentView!.bounds.maxY-2, "lost latest caption")
+render(subtitles.contentView!, "captions-overflow")
+captionScroll.contentView.scroll(to: .zero)
+liveCaptions.append("строка 9", complete: false, now: 14)
+panel.showCaptions(liveCaptions)
+expect(captionScroll.documentVisibleRect.minY <= 1, "interrupted manual reading")
+panel.showCaptions(liveCaptions, expanded: true)
+expect(subtitles.expanded && captionScroll.documentVisibleRect.maxY >= captionScroll.documentView!.bounds.maxY-2, "no expanded history")
+panel.display("Ответ на отдельный вопрос")
+let reply = app.windows.first(where: { $0.isVisible && $0.title == "Ответ Codex Vision" })
+expect(reply != nil && reply!.frame.maxY < subtitles.frame.minY && subtitles.frame.maxY < panel.frame.minY,
+       "reply overlaps captions")
+panel.clearMessage()
+expect(subtitles.isVisible, "reply closed captions")
+panel.setTranscript("Покажи папку docs в VS Code")
+expect(!panel.liveButton.isHidden && panel.liveButton.isEnabled, "capture can be stopped during speech")
+render(panel.contentView!, "live-audio-voice")
+panel.audioButton.performClick(nil)
+expect(endedAudio && !endedLive && !stopped, "speaker button stopped the screen")
+panel.playback = .off
+expect(panel.captionCard == nil && !subtitles.isVisible, "captions survived audio stop")
+expect(panel.audioButton.isHidden && !panel.liveButton.isHidden, "independent audio stop")
+render(panel.contentView!, "live-voice")
+panel.liveButton.performClick(nil)
+expect(endedLive && !stopped, "dedicated live stop")
+panel.listening = false
+panel.busy = false
+panel.live = .off
+expect(panel.liveButton.isHidden, "live indicator cleared")
+// Dictation must work on its own with no desktop or speaker permission.
+panel.dictating = true
+panel.listening = true
+panel.microphonePlacement.choose(.bottomRight)
+var spoken = PlaybackTranscript(language: "ru-RU")
+spoken.append("вот так моя речь появляется в правом нижнем углу", complete: false, now: 1)
+panel.showCaptions(spoken, source: .microphone)
+guard let strip = panel.strip else { fatalError("missing floating microphone text") }
+let micScreen = panel.microphonePlacement.anchor.screen
+expect(strip.isVisible && strip.sharingType == .none && strip.rendered.hasSuffix("углу…"), "live mic draft")
+expect(abs(strip.frame.maxX - micScreen.maxX + 16) < 1 && abs(strip.frame.minY - micScreen.minY - 16) < 1,
+       "bottom right dictation frame")
+expect(panel.live == .off && panel.playback == .off && !panel.menuButton.isHidden, "dictation needs no LIVE")
+render(strip.contentView!, "microphone-bottom-right")
+render(panel.contentView!, "dictating")
+spoken.append(String(repeating: "слово ", count: 60) + "последняя фраза", complete: false, now: 2)
+panel.showCaptions(spoken, source: .microphone)
+expect(strip.rendered.hasSuffix("последняя фраза…") && strip.rendered.hasPrefix("…") && strip.frame.height < 95,
+       "long dictation should show the latest words")
+render(strip.contentView!, "microphone-long")
+panel.microphonePlacement.choose(.topLeft)
+panel.showCaptions(spoken, source: .microphone)
+expect(strip.frame.minX == micScreen.minX + 16 && strip.frame.midY > micScreen.midY, "movement did not update existing text")
+panel.dictating = false
+panel.listening = false
+expect(panel.strip == nil && !strip.isVisible, "mic text survived stop")
+panel.live = .running
+panel.playback = .listening
+panel.videoPlacement.choose(.bottom)
+let translated = spoken.translated(to: "ru-RU") { _ in ("Сегодня мы научимся играть на пианино", true) }
+panel.showCaptions(translated, source: .translation(.toRussian))
+expect(panel.strip?.rendered == "Сегодня мы научимся играть на пианино…", "no live translated strip")
+render(panel.strip!.contentView!, "video-translation")
+panel.showCaptions(translated, source: .translation(.toRussian), expanded: true)
+expect(panel.strip != nil && panel.captionCard?.expanded == true, "lost overlay during history")
+panel.replyPlacement.choose(.bottomRight)
+panel.display("Пробный ответ в углу экрана")
+let moved = app.windows.first(where: { $0.isVisible && $0.title == "Ответ Codex Vision" })
+expect(moved != nil && moved!.frame.midX > micScreen.midX && !moved!.frame.intersects(panel.strip!.frame), "misplaced reply")
+panel.clearMessage()
+panel.replyPlacement.choose(.panel)
+panel.playback = .off
+panel.live = .off
+expect(panel.strip == nil && panel.captionCard == nil, "floating subtitles remained after playback")
+panel.desktop = false
+panel.scopeTitle = ""
+panel.guide = false
+panel.field.stringValue = "  Открой заметки  "
+panel.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+render(panel.contentView!, "draft")
+panel.actionButton.performClick(nil)
+expect(command == "Открой заметки" && panel.field.stringValue.isEmpty, "submit draft")
+panel.busy = true
+panel.status = "Смотрю на экран…"
+render(panel.contentView!, "thinking")
+panel.actionButton.performClick(nil)
+expect(stopped, "interrupt")
+panel.listening = true
+panel.setTranscript("Сделай заголовок крупнее")
+for level: CGFloat in [0.1, 0.4, 0.99, 0.6, 0.35, 0.8, 0.1] { panel.setLevel(level) }
+render(panel.contentView!, "voice")
+panel.listening = false
+panel.busy = false
+panel.display("Выберите «Формат», затем «Шрифт». Я отметил нужную кнопку на экране.")
+let card = app.windows.first(where: { $0.isVisible && $0.title == "Ответ Codex Vision" })
+expect(card?.isVisible == true, "reply")
+render(card!.contentView!, "answer")
+panel.display(String(repeating: "Длинный ответ. ", count: 100))
+expect(card!.frame.height <= 188, "reply constrained")
+expect((card!.contentView as? NSVisualEffectView)?.maskImage?.size == card!.frame.size, "mask did not resize with reply")
+panel.clearMessage()
+expect(!card!.isVisible, "dismiss")
+
+// A stream can split a table row inside the label, URL, emoji or value.
+func testFormattedReply() {
+    let report = """
+    Обе сборки готовы.
+
+    | Компонент | Статус |
+    |---|---|
+    | [Распознавание голосовых команд](https://example.org/voice/README.md) | 🟡 На проверке |
+    | [Субтитры и перевод видео](https://example.org/captions/README.md) | 🟡 На проверке |
+
+    Дождитесь **результата** проверки.
+    """
+    let answer = ReplyContent.answer("one")
+    func attribute(_ text: NSAttributedString, _ key: NSAttributedString.Key, _ needle: String) -> Any? {
+        let i = (text.string as NSString).range(of: needle).location
+        return i == NSNotFound ? nil : text.attribute(key, at: i, effectiveRange: nil)
+    }
+    let field = "Распознавание голосовых команд"
+    panel.display(report, kind: answer)
+    guard let reply = panel.feedback, let text = reply.text.textStorage else { fatalError("missing rich reply") }
+    expect(!text.string.contains("|") && !text.string.contains("**") && !text.string.contains("https://"),
+           "source syntax in reply")
+    expect((attribute(text, .link, field) as? URL)?.absoluteString == "https://example.org/voice/README.md" &&
+           (attribute(text, .link, "Субтитры") as? URL)?.absoluteString == "https://example.org/captions/README.md",
+           "table destinations")
+    let table = (attribute(text, .paragraphStyle, field) as? NSParagraphStyle)?.textBlocks.first as? NSTextTableBlock
+    expect(table?.table.numberOfColumns == 2 && table?.startingRow == 1, "reply table layout")
+    expect(text.string.components(separatedBy: "На проверке").count == 3, "missing status")
+    expect(reply.sharingType == .none && reply.text.isSelectable && !reply.text.isEditable, "reply is not a private reader")
+    expect(reply.scroll.documentVisibleRect.height >= reply.text.bounds.height - 1, "small table needs scrolling")
+    render(reply.contentView!, "formatted-answer")
+    reply.fit(in: NSSize(width: 336, height: 640))
+    expect(reply.frame.width == 336 && text.string.components(separatedBy: "Статус").count == 3,
+           "narrow table should repeat headings")
+    expect(attribute(text, .link, field) != nil && text.string.contains("Субтитры"), "lost cells after reflow")
+    render(reply.contentView!, "narrow-answer")
+
+    let raw = "## Результат\n\n- **Готово** и *проверено*\n- `SELECT`\n\n```sql\nSELECT * FROM users;\n```"
+    let styled = ReplyMarkdown.render(raw, kind: answer, width: 470)
+    expect(styled.string.hasPrefix("Результат\n•") && !styled.string.contains("**") &&
+           styled.string.contains("SELECT * FROM users;") &&
+           (attribute(styled, .font, "SELECT") as? NSFont)?.isFixedPitch == true, "missing headings, lists or code")
+    let literal = ReplyMarkdown.render("| A | B |\n|:---|---:|\n| one\\|two | `a|b` |", kind: answer, width: 470)
+    expect(literal.string.contains("one|two") && literal.string.contains("a|b"), "escaped table separator")
+    let draft = ReplyMarkdown.render("| Имя | Статус |\n|--|--|\n| [Проект](https://example.org/",
+                                     kind: answer, width: 470, streaming: true)
+    expect(draft.string.contains("Проект") && !draft.string.contains("https://") &&
+           attribute(draft, .link, "Проект") == nil, "partial link should be inert")
+    let unsafe = ReplyMarkdown.render("[локально](file:///tmp/private) [схема](custom:action) [логин](https://a@b.com)",
+                                      kind: answer, width: 470)
+    for name in ["локально", "схема", "логин"] {
+        expect(attribute(unsafe, .link, name) == nil, "unexpected link " + name)
+    }
+    let addresses = "https://example.org/safe\n[Метка](https://example.org/b)\nhttps://user@example.org/c"
+    let checked = ReplyMarkdown.render(addresses, kind: .sources, width: 470)
+    expect(attribute(checked, .link, "safe") != nil && attribute(checked, .link, "Метка") == nil &&
+           attribute(checked, .link, "user") == nil, "source policy changed")
+    let names = ReplyMarkdown.render(addresses, kind: .plain, width: 470)
+    expect(names.string == addresses && attribute(names, .link, "safe") == nil, "local text turned into a link")
+
+    let long = (0...60).map { "Строка \($0). Отчёт по выполнению." }.joined(separator: "\n")
+    panel.display(long, kind: .answer("two"), streaming: true)
+    expect(reply.text.bounds.height > reply.scroll.documentVisibleRect.height, "long reply should scroll")
+    let selected = (reply.text.string as NSString).range(of: "Строка 5")
+    reply.text.setSelectedRange(selected)
+    reply.scroll.contentView.scroll(to: NSPoint(x: 0, y: 80))
+    let readingAt = reply.scroll.documentVisibleRect.minY
+    panel.display(long + "\nСледующая строка", kind: .answer("two"))
+    expect(readingAt > 0 && abs(reply.scroll.documentVisibleRect.minY - readingAt) <= 1 &&
+           reply.text.selectedRange() == selected, "stream reset the scroll position or selection")
+    let old = reply.frame
+    reply.toggleSize()
+    expect(reply.expanded && reply.frame.width >= old.width && reply.frame.height >= old.height &&
+           reply.frame.maxY == old.maxY, "unbounded expanded reply")
+    panel.display("Короткий ответ", kind: .answer("three"))
+    expect(reply.scroll.documentVisibleRect.minY == 0 && reply.text.selectedRange().length == 0,
+           "new message kept an old selection")
+    reply.onClose()
+    panel.display("Короткий ответ и продолжение", kind: .answer("three"))
+    expect(panel.feedback == nil, "a closed reply returned on the next delta")
+    panel.display("Следующий ответ", kind: .answer("four"))
+    expect(panel.feedback?.isVisible == true, "close swallowed a different reply")
+    panel.clearMessage()
+    expect(!reply.isVisible, "closing reply failed")
+}
+testFormattedReply()
+panel.orderOut(nil)
+
+func testHoverInput() {
+    let p = VisionPanel()
+    defer { p.orderOut(nil) }
+    p.hoverInput = true
+    // Keep the synthetic panel away from the person's actual mouse.
+    p.position = NSEvent.mouseLocation.x > (p.screenForPointer()?.visibleFrame.midX ?? 0) ? "left" : "right"
+    p.show()
+    expect(p.isVisible && p.folded && p.frame.size == NSSize(width: 64, height: 16), "starts as a small handle")
+    expect(p.field.isHidden && !p.isKeyWindow && p.sharingType == .none, "folded strip took keyboard focus")
+    let tiny = p.frame
+    let handle = p.contentView!.subviews.compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == "Показать поле ввода" }!
+    expect(handle.trackingAreas.contains { $0.options.contains(.activeAlways) && $0.options.contains(.mouseEnteredAndExited) },
+           "missing nonactivating hover target")
+    render(p.contentView!, "input-strip")
+    func event(_ type: NSEvent.EventType) -> NSEvent {
+        NSEvent.enterExitEvent(with: type, location: .zero, modifierFlags: [], timestamp: 0,
+                               windowNumber: p.windowNumber, context: nil, eventNumber: 1, trackingNumber: 0, userData: nil)!
+    }
+    handle.mouseEntered(with: event(.mouseEntered))
+    let full = p.frame
+    expect(!p.folded && !p.field.isHidden && !p.isKeyWindow && full.width == 336 && full.contains(tiny), "hover must only reveal")
+    expect((p.contentView as? Glass)?.maskImage?.size == full.size, "unmasked expanded surface")
+    p.mouseExited(with: event(.mouseExited))
+    RunLoop.current.run(until: Date().addingTimeInterval(0.45))
+    expect(p.folded && p.frame == tiny, "did not fold after pointer leave")
+    p.focusInput()
+    expect(!p.folded && p.frame == full, "keyboard did not reveal field")
+    p.field.stringValue = "Черновик"
+    p.releaseFocus()
+    p.foldInput()
+    expect(!p.folded && p.field.stringValue == "Черновик", "lost a draft")
+    p.field.stringValue = ""
+    p.foldInput()
+    p.live = .running
+    p.playback = .listening
+    expect(p.folded && !p.liveButton.isHidden && !p.audioButton.isHidden && p.field.isHidden, "hidden stream indicators")
+    render(p.contentView!, "input-strip-live")
+    p.dictating = true
+    p.listening = true
+    p.setTranscript("Проверка")
+    p.microphonePlacement.choose(.bottomRight)
+    p.showCaptions(spoken, source: .microphone)
+    let position = p.strip?.frame
+    expect(p.folded && p.field.isHidden && !p.speechButton.isHidden, "dictation reopened the field")
+    expect(p.strip?.isVisible == true, "lost separately placed microphone text")
+    render(p.contentView!, "input-strip-dictation")
+    handle.mouseEntered(with: event(.mouseEntered))
+    expect(!p.folded && p.strip?.frame == position && !p.isKeyWindow, "hover moved dictation or took focus")
+    p.foldInput()
+    expect(p.folded && p.strip?.frame == position && p.dictating, "folding interrupted dictation")
+    p.dictating = false
+    p.busy = true
+    render(p.contentView!, "input-strip-busy")
+    let buttons = [handle, p.speechButton, p.actionButton, p.audioButton, p.liveButton]
+    for (i,b) in buttons.enumerated() {
+        expect(!b.isHidden && p.contentView!.bounds.contains(b.frame), "missing compact control")
+        for other in buttons.dropFirst(i+1) {
+            expect(!b.frame.intersects(other.frame), "overlapping compact controls")
+        }
+    }
+    var stops = 0
+    p.onVoice = { stops += 1 }
+    p.onStop = { stops += 1 }
+    p.onEndLive = { stops += 1 }
+    p.onEndAudio = { stops += 1 }
+    for button in buttons.dropFirst() { button.performClick(nil) }
+    expect(stops == 4 && p.folded, "compact controls not clickable")
+    p.listening = false
+    p.busy = false
+    p.playback = .off
+    p.live = .off
+    expect(p.frame == tiny && (p.contentView as? Glass)?.maskImage?.size == tiny.size, "drift after live mode")
+    p.hoverInput = false
+    p.foldInput()
+    expect(!p.folded && p.frame == full && !p.field.isHidden, "pinning did not restore the full panel")
+}
+testHoverInput()
+let hintWindow = FloatingPanel(size: NSSize(width: 720, height: 200), passive: true)
+let hints = HintsView(frame: NSRect(x: 0, y: 0, width: 720, height: 200))
+hints.hints = [Hint(kind:"box", x: 60, y: 42, width: 110, height: 46, label: "Формат"),
+               Hint(kind:"ring", x: 302, y: 43, width: 52, height: 52, label: "Цвет", color: "mint"),
+               Hint(kind:"pointer", x: 496, y: 42, label: "Здесь", color: "pink"),
+               Hint(kind:"note", x: 650, y: 75, label: "Готово", color: "orange")]
+hintWindow.contentView = hints
+expect(hintWindow.ignoresMouseEvents && !hintWindow.canBecomeKey, "click through")
+render(hints, "hints")
+final class SampleText: NSView {
+    override var isFlipped: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.white.setFill()
+        bounds.fill()
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 24, weight: .medium), .foregroundColor: NSColor.black
+        ]
+        for (text, x, y) in [("Export", 50, 34), ("Печать", 280, 177), ("Zoom", 450, 62), ("Zoom", 455, 134)] {
+            (text as NSString).draw(at: NSPoint(x: x, y: y), withAttributes: attributes)
+        }
+        let small: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 10), .foregroundColor: NSColor.white
+        ]
+        NSColor(white: 0.13, alpha: 1).setFill()
+        NSRect(x: 28, y: 82, width: 140, height: 100).fill()
+        for (text, y) in [("config", 92), ("docs", 119), ("config", 146)] {
+            (text as NSString).draw(at: NSPoint(x: 54, y: y), withAttributes: small)
+        }
+        ("see docs here" as NSString).draw(at: NSPoint(x: 216, y: 30), withAttributes: attributes)
+        ("read docs here" as NSString).draw(at: NSPoint(x: 216, y: 99), withAttributes: attributes)
+    }
+}
+let sample = SampleText(frame: NSRect(x: 0, y: 0, width: 580, height: 240))
+let samplePanel = FloatingPanel(size: sample.frame.size, passive: true)
+samplePanel.contentView = sample
+render(sample, "text")
+// Exercise the real Swift pipe and Go helper, including a queued cold command,
+// with an intentionally missing CLI and a synthetic 640 x 480 desktop.
+if let path = ProcessInfo.processInfo.environment["CODEX_VISION_TEST_APP"] {
+    let url = URL(fileURLWithPath: path, isDirectory: true)
+    let session = Session(appURL: url, executable: "")
+    var started = ProcessInfo.processInfo.systemUptime
+    var offline = false
+    var marked = false
+    var startedLive = false, endedStream = false
+    var samples = [Double]()
+    func submitLocal() {
+        started = ProcessInfo.processInfo.systemUptime
+        panel.field.stringValue = "покажи центр окна"
+        panel.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+        panel.actionButton.performClick(nil)
+    }
+    panel.onSubmit = { text in
+        // Exclude the artificial button press animation in performClick.
+        started = ProcessInfo.processInfo.systemUptime
+        session.submit(text, speed: "rapid", feed: true, quick: true, model: "", priority: false)
+    }
+    session.receive = { event in
+        switch event.type {
+        case "offline": offline = true
+        case "local_ready": expect(event.mode == "observe", "guide on startup")
+        case "tool": expect(event.name == "local_center", "unexpected capture or model tool")
+        case "marks":
+            guard let m = event.marks?.first else { expect(false, "missing pointer"); return }
+            marked = m.kind == "pointer" && m.x == 320 && m.y == 240
+        case "done":
+            expect(marked && event.local_ms != nil, "local completion")
+            marked = false
+            samples.append((ProcessInfo.processInfo.systemUptime - started) * 1000)
+            if samples.count < 6 { submitLocal() }
+            else { session.startLive() }
+        case "live_ready":
+            expect(samples.count == 6, "stream activated early")
+            startedLive = true
+            session.stop()
+        case "live_stopped": endedStream = true
+        case "ready", "frame", "error", "fatal": expect(false, event.text ?? event.type)
+        default: break
+        }
+    }
+    expect(session.start(guide: true, mock: true), "start synthetic helper")
+    submitLocal()
+    let deadline = Date().addingTimeInterval(8)
+    while (samples.count < 6 || !offline || !endedStream) && Date() < deadline {
+        RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+    }
+    session.close()
+    expect(samples.count == 6 && offline, "local commands without Codex")
+    expect(startedLive && endedStream, "synthetic live producer did not start and stop")
+    print(String(format: "Local Swift–Go–Swift test, warm median %.2f ms (mock)", samples.dropFirst().sorted()[2]))
+}
+print("Codex Vision AppKit fixture passed")

@@ -71,6 +71,20 @@ type Monitor struct {
 	PixelWidth  int    `json:"pixel_width,omitempty"`
 	PixelHeight int    `json:"pixel_height,omitempty"`
 }
+
+// DisplayStream is a local, read-only source. Revision is zero until all
+// displays have supplied a frame. Latest returns a copy in virtual desktop
+// coordinates. Implementations must allow Close during polling or copying.
+type DisplayStream interface {
+	Revision(context.Context) (uint64, error)
+	Latest(context.Context) (image.Image, uint64, error)
+	Close()
+}
+
+type DisplayStreamer interface {
+	OpenDisplayStream(context.Context, []Monitor) (DisplayStream, error)
+}
+
 type Window struct {
 	ProcessAllowed *bool  `json:"process_allowed,omitempty"`
 	AllowedProcess string `json:"allowed_process,omitempty"`

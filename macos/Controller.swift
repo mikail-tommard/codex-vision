@@ -1,0 +1,1251 @@
+import AppKit
+
+final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
+    private let session = Session()
+    private let voice = Voice()
+    private let computerAudio = ComputerAudio()
+    private let translator = LiveTranslation()
+    private let notes = MediaNotes()
+    private let factCheck = MediaTask()
+    private var lastClaim: PlaybackTranscript?
+    private var checking = false
+    private var translation: VideoTranslation?
+    private var dictation: DictationTranscript?
+    private var dictationExpiry: Timer?
+    private var playbackLanguage = "ru-RU"
+    private var playbackUpdate: Timer?
+    // Permission to hear applications is not a request to show or translate them.
+    private var captionsEnabled = false
+    private var captionRevision: UInt64 = 0
+    private var deferredCaptions: CaptionRequest?
+    private let shortcuts = Shortcuts()
+    private let overlay = Overlay()
+    private let panel = VisionPanel()
+    private let settings = UserDefaults.standard
+    private var tray: NSStatusItem!
+    private var answer = ""
+    private var itemID = ""
+    private var connected = false
+    private var cancelling = false
+    private var holding = false
+    private var manual = false
+    private var recap: Timer?
+    private var refresh: Timer?
+    private var safetyStop: Timer?
+    private var previewTimer: Timer?
+    private var draftIntent: CommandIntent?
+    private var previewID: UInt64 = 0
+    private var visiblePreview = false
+    private var reposition: Timer?
+    private var customMessage: String?
+    private var guide = true
+    private var speed = "fast"
+    private var quick = true
+    private var feed = false
+    private var offline: String?
+    private var models = [String: Bool]()
+    private var model = ""
+    private var priority = false
+    // Sharing scope belongs to the current panel session, never to the model.
+    private var scope = ""
+    private var listing: ScreenRequest?
+    private var questionAfterPick: String?
+    private var waitingForLive: String?
+    private var sharedDisplays = [NSNumber: NSRect]()
+
+    private var displays: [NSNumber: NSRect] {
+        var frames = [NSNumber: NSRect]()
+        for screen in NSScreen.screens {
+            if let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                frames[id] = screen.frame
+            }
+        }
+        return frames
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        signal(SIGPIPE, SIG_IGN)
+        tray = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        tray.button?.image = symbol("cursorarrow.rays", 15, .semibold)
+        tray.button?.toolTip = "Codex Vision"
+        let menu = NSMenu()
+        menu.delegate = self
+        tray.menu = menu
+        panel.delegate = self
+        panel.onDismiss = { [weak self] in self?.hide() }
+        panel.onSubmit = { [weak self] in self?.submit($0) }
+        panel.onVoice = { [weak self] in self?.toggleVoice() }
+        panel.onEdit = { [weak self] in self?.holdForEdit() }
+        panel.onStop = { [weak self] in
+            if self?.voice.dictating == true { self?.voice.stop() } else { self?.stop() }
+        }
+        panel.onEndLive = { [weak self] in self?.endLive() }
+        panel.onEndAudio = { [weak self] in self?.stopPlayback() }
+        panel.onHideCaptions = { [weak self] in
+            if self?.voice.dictating == true { self?.voice.stop() } else { self?.setCaptions(.hide) }
+        }
+        panel.onMenu = { [weak self] view in self?.showMenu(below: view) }
+        panel.didSnap = { [weak self] in self?.settings.set($0, forKey: "position") }
+        panel.position = settings.string(forKey: "position") ?? "center"
+        panel.hoverInput = !settings.bool(forKey: "pinInput")
+        speed = settings.string(forKey: "speed") ?? "rapid"
+        voice.rapid = speed == "rapid"
+        quick = !settings.bool(forKey: "disableQuick")
+        feed = settings.bool(forKey: "feed")
+        voice.language = settings.string(forKey: "language") ?? "ru-RU"
+        voice.allowAppleService = settings.bool(forKey: "appleSpeech")
+        if settings.string(forKey: "playbackLanguage") != "ru-RU", OfflineSpeech.available("en-US") {
+            playbackLanguage = "en-US"
+        }
+        notes.onNotice = { [weak self] message, problem in
+            guard let self = self else { return }
+            self.panel.takingNotes = self.notes.recording
+            if problem || (!self.panel.busy && !self.checking) { self.panel.display(message, kind: problem ? .warning : .plain) }
+        }
+        computerAudio.onState = { [weak self] state in self?.playbackChanged(state) }
+        translator.onChange = { [weak self] in self?.renderCaptions() }
+        translator.onFailure = { [weak self] in
+            self?.translation = nil
+            self?.renderCaptions()
+            self?.warning("Перевод недоступен. Показываю оригинал на языке видео.")
+        }
+        computerAudio.onChange = { [weak self] in
+            guard let self = self else { return }
+            if self.notes.recording, let transcript = self.computerAudio.current { self.notes.receive(transcript) }
+            self.lastClaim?.expire(now: ProcessInfo.processInfo.systemUptime)
+            if self.dictation == nil { self.renderCaptions() }
+            self.schedulePlaybackUpdate()
+        }
+        computerAudio.onProblem = { [weak self] text in
+            self?.stopPlayback()
+            self?.warning(text)
+        }
+        voice.onText = { [weak self] phrase in
+            if !phrase.isEmpty { self?.holdForEdit() }
+            self?.panel.setTranscript(phrase)
+            self?.previewSpeech(phrase)
+        }
+        voice.onLevel = { [weak self] in self?.panel.setLevel($0) }
+        voice.onDictation = { [weak self] update in
+            guard let self = self, self.dictation != nil else { return }
+            if let position = self.dictation?.receive(update.text, complete: update.complete,
+                                                       now: ProcessInfo.processInfo.systemUptime) {
+                self.panel.microphonePlacement.choose(position)
+                self.panel.clearCaptions()
+            }
+            self.renderCaptions()
+        }
+        voice.onDictationEnd = { [weak self] in
+            self?.dictationExpiry?.invalidate()
+            self?.dictationExpiry = nil
+            self?.dictation = nil
+            self?.panel.dictating = false
+            self?.renderCaptions()
+        }
+        voice.onPreparing = { [weak self] in
+            self?.panel.listening = true
+            self?.panel.setTranscript("Готовлю диктовку…")
+        }
+        voice.onPhrase = { [weak self] text in
+            self?.panel.setTranscript("")
+            // Vosk hears «веди» as «введи» in this short audio command.
+            if self?.panel.playback == .listening && text.lowercased() == "введи конспект" {
+                self?.submit("Веди конспект")
+            } else { self?.submit(text) }
+        }
+        voice.onListening = { [weak self] listening in
+            self?.panel.listening = listening
+            self?.panel.setTranscript("")
+            if !listening { self?.cancelPreview() }
+        }
+        voice.onProblem = { [weak self] in self?.warning($0) }
+        voice.onStop = { [weak self] in self?.stop() }
+        shortcuts.helperPID = { [weak self] in self?.session.pid }
+        shortcuts.toggle = { [weak self] in self?.toggle() }
+        shortcuts.edit = { [weak self] in
+            guard let self = self else { return }
+            self.holdForEdit()
+            self.voice.stop()
+            self.present()
+        }
+        shortcuts.stop = { [weak self] in
+            if self?.panel.isVisible == true { self?.stop() }
+        }
+        shortcuts.takeover = { [weak self] in self?.stop(manual: true) }
+        shortcuts.install()
+        session.receive = { [weak self] event in self?.handle(event) }
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification,
+                     NSWorkspace.screensDidSleepNotification] {
+            workspace.addObserver(self, selector: #selector(suspend), name: name, object: nil)
+        }
+        workspace.addObserver(self, selector: #selector(appChanged),
+                              name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        panel.show()
+        if !settings.bool(forKey: "introducedWindows") {
+            panel.display("Наведите курсор на синюю полоску или нажмите Fn, чтобы открыть поле ввода. Дважды нажмите Esc для остановки.\n\nСейчас включены подсказки. По запросу Codex может получить снимок активного окна. В меню слева можно выбрать другое окно или весь рабочий стол.")
+            settings.set(true, forKey: "introducedWindows")
+        }
+        session.start(guide: true)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        cancelCheck()
+        notes.closeLocally()
+        computerAudio.stop()
+        voice.stop()
+        translator.stop()
+        session.close()
+        overlay.clear()
+        overlay.follow(false)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        present()
+        return true
+    }
+
+    func applicationDidChangeScreenParameters(_ notification: Notification) {
+        overlay.clear()
+        // Full-screen apps can change the menu bar and visibleFrame without
+        // changing which displays were shared. Only stop for a new layout.
+        if panel.live != .off && sharedDisplays != displays {
+            endLive(silent: true)
+            warning("Изменился состав экранов. Для продолжения включите трансляцию заново.")
+        }
+        if panel.isVisible { panel.show() }
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        panel.placeFeedback()
+        guard NSEvent.pressedMouseButtons & 1 == 1, panel.isVisible, !panel.folded else { return }
+        reposition?.invalidate()
+        reposition = Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { [weak self] timer in
+            guard let self = self, self.panel.isVisible else { timer.invalidate(); return }
+            if NSEvent.pressedMouseButtons & 1 == 0 {
+                timer.invalidate()
+                if let screen = self.panel.screen { self.panel.snap(on: screen) }
+            }
+        }
+    }
+
+    @objc private func appChanged() { overlay.clear() }
+    @objc private func suspend() { hide() }
+
+    private func toggle() {
+        if panel.isVisible && !panel.folded { hide() }
+        else { present() }
+    }
+
+    private func present() {
+        panel.show(focus: !panel.busy || holding)
+        if !session.connected { session.start(guide: guide) }
+    }
+
+    private func hide() {
+        reposition?.invalidate()
+        stop()
+        session.close()
+        connected = false
+        finishTask()
+        panel.field.stringValue = ""
+        panel.clearMessage()
+        panel.orderOut(nil)
+        answer = ""
+        itemID = ""
+        listing = nil
+        questionAfterPick = nil
+        setScope("")
+    }
+
+    private func cancelPreview() {
+        previewTimer?.invalidate()
+        draftIntent = nil
+        previewID &+= 1
+        if visiblePreview { overlay.clear(); visiblePreview = false }
+    }
+
+    private func previewSpeech(_ phrase: String) {
+        cancelPreview()
+        guard quick, voice.listening, !voice.dictating, !phrase.isEmpty, phrase.utf8.count <= 1024 else { return }
+        // Prepare routing even with LIVE running or while correcting a task.
+        // This does not start a turn, capture an image or change any settings.
+        draftIntent = CommandIntent(phrase, listening: panel.playback == .listening)
+        guard scope.isEmpty, !panel.busy else { return }
+        let id = previewID
+        previewTimer = Timer.scheduledTimer(withTimeInterval: 0.10, repeats: false) { [weak self] _ in
+            guard let self = self, self.previewID == id, self.voice.listening,
+                  self.quick, !self.panel.busy else { return }
+            self.session.preview(phrase, id: id)
+        }
+    }
+
+    private func toggleVoice() {
+        if voice.requested {
+            voice.stop()
+            if !panel.folded { panel.focusInput() }
+        } else {
+            panel.releaseFocus()
+            panel.clearMessage()
+            if !session.connected { session.start(guide: guide) }
+            voice.start()
+        }
+    }
+
+    private func holdForEdit() {
+        guard panel.busy, !cancelling, !holding else { return }
+        invalidateCaptionRequest()
+        holding = true
+        shortcuts.watching = false
+        overlay.follow(false)
+        session.hold()
+        panel.status = "Уточните команду…"
+    }
+
+    private func submit(_ text: String, routed: Bool = false) {
+        let draft = draftIntent
+        cancelPreview()
+        guard !cancelling else { warning("Остановка ещё выполняется. Дождитесь её завершения."); return }
+        guard text.utf8.count <= 32768 else { warning("Слишком длинная команда. Сократите текст."); return }
+        if Voice.isStop(text) { stop(); return }
+        if panel.live == .starting || panel.playback == .starting {
+            waitingForLive = text
+            return
+        }
+        invalidateCaptionRequest()
+        let listening = panel.playback == .listening
+        let intent = draft?.finalized(text, listening: listening) ?? CommandIntent(text, listening: listening)
+        if let request = intent.media,
+           request != .followupSources || lastClaim != nil {
+            if holding {
+                customMessage = ""
+                stop(manual: true)
+            }
+            handleMedia(request)
+            return
+        }
+        if let request = intent.captions {
+            if holding {
+                customMessage = ""
+                stop(manual: true)
+            }
+            setCaptions(request)
+            return
+        }
+        cancelCheck()
+        lastClaim = nil
+        if !routed && !panel.busy {
+            let request = intent.screen
+            switch request {
+            case .desktop where scope != "desktop":
+                guard enableDesktop() else { return }
+            case .inventory, .editorStatus:
+                requestWindows(request)
+                return
+            case .editorView where scope.isEmpty:
+                requestWindows(.editorView, question: text)
+                return
+            default: break
+            }
+        }
+        if ["убери подсказки", "убери метки", "очисти подсказки", "clear hints", "clear annotations"].contains(
+            text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))) {
+            overlay.clear()
+            panel.clearMessage()
+            if holding { stop() }
+            return
+        }
+        guard session.start(guide: guide) else { return }
+        answer = ""
+        itemID = ""
+        customMessage = nil
+        recap?.invalidate()
+        panel.clearMessage()
+        overlay.clear()
+        panel.releaseFocus()
+        panel.busy = true
+        holding = false
+        panel.status = connected ? "Думаю…" : "Подключаюсь…"
+        shortcuts.watching = !guide
+        session.submit(text, speed: speed, feed: feed, quick: quick, model: model, priority: priority,
+                       scope: scope, live: panel.live == .running, audio: computerAudio.current,
+                       panel: captionState)
+    }
+
+    private func stop(manual: Bool = false) {
+        if panel.live != .off && !manual { endLive(); return }
+        cancelPreview()
+        if voice.requested { voice.stop() }
+        overlay.clear()
+        overlay.follow(false)
+        shortcuts.watching = false
+        if !panel.busy {
+            panel.clearMessage()
+            return
+        }
+        guard !cancelling else { return }
+        self.manual = manual
+        cancelling = true
+        panel.status = "Останавливаю…"
+        panel.clearMessage()
+        safetyStop = Timer.scheduledTimer(withTimeInterval: 5, repeats: false) { [weak self] _ in
+            guard let self = self, self.cancelling else { return }
+            if self.panel.live != .off { self.endLive(silent: true) }
+            self.session.close()
+            self.connected = false
+            self.finishTask()
+            self.panel.display("Соединение закрыто. Действия остановлены.")
+        }
+        session.stop(keepLive: manual && panel.live == .running)
+    }
+
+    private func finishTask() {
+        invalidateCaptionRequest()
+        playbackUpdate?.invalidate()
+        playbackUpdate = nil
+        shortcuts.watching = false
+        overlay.follow(false)
+        safetyStop?.invalidate()
+        cancelling = false
+        holding = false
+        panel.busy = false
+        panel.status = ""
+        tray.button?.toolTip = panel.live == .off ? "Codex Vision" :
+            (panel.playback == .listening ? "Codex Vision · LIVE · звук" : "Codex Vision · LIVE")
+        refresh?.invalidate()
+    }
+
+    private func warning(_ text: String) {
+        if !panel.isVisible { return }
+        panel.display(text, kind: .warning)
+    }
+
+    private func showAnswer() {
+        refresh?.invalidate()
+        guard !answer.isEmpty, !cancelling else { return }
+        panel.display(answer, kind: .answer(itemID), streaming: panel.busy)
+    }
+
+    private func handle(_ e: Event) {
+        if cancelling && !["done","stopped","fatal","error","warning"].contains(e.type) { return }
+        switch e.type {
+        case "live_ready":
+            guard panel.live == .starting, panel.isVisible else { endLive(silent: true); return }
+            panel.live = .running
+            panel.status = ""
+            if panel.playback == .starting { startPlayback() }
+            else { resumeWaitingCommand() }
+        case "live_stopped": endLive()
+        case "windows":
+            handleWindows(e.windows ?? [])
+        case "preview":
+            guard e.preview_id == previewID, quick, voice.listening, !panel.busy else { return }
+            overlay.show(e.marks ?? [])
+            visiblePreview = true
+        case "local_ready":
+            shortcuts.approving = e.confirm ?? true
+        case "offline":
+            connected = false
+            offline = e.text
+            models.removeAll()
+        case "ready":
+            connected = true
+            offline = nil
+            models = e.models ?? [:]
+            if models[model] == nil {
+                model = e.model ?? ""
+                priority = false
+            }
+            shortcuts.approving = e.confirm ?? true
+            if panel.busy && !holding { panel.status = "Думаю…" }
+        case "working":
+            panel.status = connected ? "Думаю…" : "Подключаюсь…"
+        case "steering": panel.status = "Уточняю задачу…"
+        case "frame":
+            let progress = panel.live == .running ? "Кадр · \(e.count ?? 0)" : "Автокадры · \(e.count ?? 0) из 12"
+            tray.button?.toolTip = "Codex Vision · \(progress)"
+            if !holding { panel.status = panel.live == .running ? "Смотрю на экран…" : progress }
+        case "tool":
+            let name = e.name ?? ""
+            let action = ["desktop_act","vision_sequence","mouse_drag","ui_fill_batch","local_point","local_click"].contains(name)
+            if action || name == "window_focus" { overlay.clear() }
+            overlay.follow(action)
+            panel.status = [
+                "desktop_observe": "Смотрю на экран…", "desktop_act": "Выполняю…",
+                "vision_sequence": "Выполняю серию…",
+                "desktop_overview": "Смотрю на рабочий стол…", "window_snapshot": "Смотрю выбранное окно…",
+                "window_list": "Ищу окно…", "window_focus": "Переключаю окно…",
+                "ui_controls": "Ищу элементы…", "app_launch": "Открываю приложение…",
+                "ui_fill_batch": "Заполняю поля…", "mouse_drag": "Перемещаю…",
+                "vision_mark": "Отмечаю на экране…", "local_text": "Ищу надпись на Mac…"
+            ][name] ?? (name.hasPrefix("local_") ? "На Mac…" : "Выполняю…")
+        case "sequence_progress":
+            guard panel.busy, !holding, let count = e.count, let total = e.total, count > 0, count <= total else { return }
+            panel.status = "Серия · \(count) из \(total)"
+            if count == total { overlay.follow(false) }
+        case "tool_end":
+            overlay.follow(false)
+            panel.status = holding ? "Уточните команду…" : "Думаю…"
+        case "marks": overlay.show(e.marks ?? [])
+        case "caption_request":
+            guard let id = e.id else { return }
+            session.captionResult(id: id, result: handleCaptionRequest(e))
+        case "answer", "delta":
+            if itemID != e.id { answer = ""; itemID = e.id ?? "" }
+            if e.type == "answer" { answer = e.text ?? "" }
+            else if answer.utf8.count < 65536 { answer += e.text ?? "" }
+            if refresh?.isValid != true {
+                refresh = Timer.scheduledTimer(withTimeInterval: 0.07, repeats: false) { [weak self] _ in self?.showAnswer() }
+            }
+        case "done":
+            let wasCancelling = cancelling
+            let queued = !cancelling && !holding ? deferredCaptions : nil
+            finishTask()
+            if !wasCancelling { showAnswer() }
+            if let request = queued, panel.isVisible, !voice.dictating {
+                let decision = captionState.decision(request, notes: notes.recording || notes.saving)
+                if decision == .consent || decision == .switching { setCaptions(request) }
+            }
+            if let ms = e.local_ms, !wasCancelling {
+                panel.status = "На Mac · \(ms) мс"
+                recap = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: false) { [weak self] _ in
+                    if self?.panel.busy == false { self?.panel.status = "" }
+                }
+            }
+        case "stopped":
+            finishTask()
+            panel.display(customMessage ?? (manual ? "Управление у вас. Я остановился." : "Остановлено."))
+            manual = false
+        case "warning":
+            if listing != nil { listing = nil; questionAfterPick = nil; panel.status = "" }
+            customMessage = e.text
+            warning(e.text ?? "Проверьте команду.")
+        case "fatal", "error":
+            if e.type == "fatal" {
+                stopPlayback()
+                endLive(silent: true)
+                connected = false; listing = nil; questionAfterPick = nil; setScope("")
+            }
+            finishTask()
+            voice.stop()
+            overlay.clear()
+            warning(e.text ?? "Не удалось выполнить задачу.")
+        default: break
+        }
+    }
+
+    private func showMenu(below view: NSView) {
+        let menu = NSMenu()
+        menu.delegate = self
+        menu.popUp(positioning: nil, at: NSPoint(x: -4, y: -8), in: view)
+    }
+
+    private func setScope(_ id: String, name: String = "") {
+        scope = id
+        panel.desktop = id == "desktop"
+        panel.scopeTitle = panel.desktop ? "Весь рабочий стол" : name
+        overlay.clear()
+        panel.clearMessage()
+    }
+
+    private func cancelCheck() {
+        guard checking else { return }
+        checking = false
+        factCheck.cancel()
+        if !panel.busy { panel.status = "" }
+    }
+
+    private func handleMedia(_ request: MediaRequest) {
+        if !voice.dictating { voice.stop() }
+        switch request {
+        case .finishNotes:
+            guard notes.recording else {
+                panel.display(notes.saving ? "Сохраняю заметки…" : "Сейчас заметки не ведутся.")
+                return
+            }
+            notes.finish()
+            return
+        case .showNotes:
+            guard let url = notes.location else { panel.display("В этом сеансе заметок пока нет."); return }
+            let summary = notes.preview.isEmpty ? "Готовых пунктов пока нет." : notes.preview
+            panel.display(summary + "\nДокументы/Codex Vision/" + url.lastPathComponent)
+            return
+        case .startNotes where panel.playback == .off:
+            enablePlayback(afterApproval: "Веди заметки")
+            return
+        default: break
+        }
+        guard let current = computerAudio.current else {
+            warning("Сначала включите «Слышать звук компьютера» и дождитесь речи.")
+            return
+        }
+        if request == .startNotes || request == .summarize {
+            notes.begin(current, once: request == .summarize)
+            return
+        }
+        // Freeze the claim now. New speech can neither steer the check nor
+        // change its subject when the user asks for sources afterwards.
+        var claim = request == .followupSources ? lastClaim : current.excerpt(Array(current.lines.suffix(4)))
+        claim?.expire(now: ProcessInfo.processInfo.systemUptime)
+        guard let fragment = claim, !fragment.lines.isEmpty else {
+            warning("Не расслышал утверждение за последнюю минуту. Повторите фрагмент и проверьте язык видео.")
+            return
+        }
+        cancelCheck()
+        lastClaim = fragment
+        panel.clearMessage()
+        checking = true
+        panel.status = request == .check ? "Проверяю утверждение…" : "Проверяю источники…"
+        factCheck.run(request == .check ? .check : .sources, transcript: fragment) { [weak self] answer in
+            guard let self = self, self.checking, self.panel.playback == .listening else { return }
+            self.checking = false
+            if !self.panel.busy { self.panel.status = "" }
+            if let answer = answer { self.panel.display(answer, kind: .sources) }
+            else { self.warning("Codex не смог проверить утверждение. Проверьте подключение и повторите вопрос.") }
+        }
+    }
+
+    private func enablePlayback(show: Bool = false, translate pair: VideoTranslation? = nil, afterApproval: String? = nil) {
+        guard !panel.busy, listing == nil, panel.playback == .off, panel.live != .starting else { return }
+        voice.stop()
+        panel.show()
+        let selected = pair?.source ?? playbackLanguage
+        guard OfflineSpeech.available(selected) else {
+            warning("Для звука компьютера нужна сборка с локальным распознаванием --offline-speech.")
+            return
+        }
+        guard CGPreflightScreenCaptureAccess() else {
+            warning("Разрешите Codex Vision запись экрана в меню «Доступ к экрану и управлению…».")
+            return
+        }
+        let screens = panel.live == .off
+            ? "Включится LIVE для всех мониторов. По запросу можно увидеть и перекрытое окно.\n\n" : ""
+        let language = pair?.name ?? (selected == "ru-RU" ? "русский" : "английский")
+        if selected == "en-US" { EnglishVideoModel.warm() }
+        let policy = guide ? "Работают только подсказки." : "Панель переключится на «Только подсказки»."
+        let display = show ? "Покажу запрошенные субтитры." : "Текст и перевод появятся только по вашей команде."
+        guard approve("Слышать звук компьютера?",
+            screens + "Mac распознаёт речь приложений. Язык видео — \(language). \(display) Микрофон не требуется. Во время обычной задачи Codex получает экран и речь за последнюю минуту с обновлениями. Для заметок и проверки фактов по команде отправляется только текст. Возможен поиск по публичным фактам. В речь могут попасть личные данные.\n\n\(policy) Кнопка динамика выключает звук, LIVE останавливает всё.",
+            action: "Включить") else { return }
+        guard panel.isVisible, !panel.busy, listing == nil else { return }
+        // A playback transcript is always handled in a read-only thread.
+        // It cannot enter a thread with tools for posting input.
+        let restart = !guide
+        if restart {
+            session.close()
+            connected = false
+            guide = true
+            panel.guide = true
+        }
+        panel.clearMessage()
+        translation = pair
+        playbackLanguage = selected
+        if pair != nil { settings.set(selected, forKey: "playbackLanguage") }
+        captionsEnabled = show
+        waitingForLive = afterApproval
+        panel.playback = .starting
+        if panel.live == .running && !restart { startPlayback() }
+        else { beginLive() }
+    }
+
+    private func startPlayback() {
+        guard panel.live == .running, panel.isVisible, guide else { stopPlayback(); return }
+        recap?.invalidate()
+        panel.status = "Подключаю звук…"
+        computerAudio.start(language: playbackLanguage)
+    }
+
+    private func playbackChanged(_ state: ComputerAudio.State) {
+        panel.playback = state
+        switch state {
+        case .starting: break
+        case .listening:
+            guard panel.live == .running, panel.isVisible, guide else { stopPlayback(); return }
+            panel.status = ""
+            tray.button?.toolTip = "Codex Vision · LIVE · звук"
+            renderCaptions()
+            resumeWaitingCommand()
+        case .off:
+            invalidateCaptionRequest()
+            cancelCheck()
+            lastClaim = nil
+            notes.closeLocally()
+            panel.takingNotes = false
+            translator.stop()
+            translation = nil
+            captionsEnabled = false
+            playbackUpdate?.invalidate()
+            playbackUpdate = nil
+            waitingForLive = nil
+            if !panel.busy { panel.status = "" }
+            session.stopAudio()
+            if panel.live != .off { tray.button?.toolTip = "Codex Vision · LIVE" }
+        }
+    }
+
+    private func resumeWaitingCommand() {
+        if let text = waitingForLive {
+            waitingForLive = nil
+            submit(text)
+        }
+    }
+
+    private func schedulePlaybackUpdate() {
+        guard panel.busy, !holding, !cancelling, playbackUpdate?.isValid != true else { return }
+        playbackUpdate = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: false) { [weak self] _ in
+            guard let self = self, self.panel.busy, !self.holding, !self.cancelling,
+                  let latest = self.computerAudio.current else { return }
+            self.session.updateAudio(latest)
+        }
+    }
+
+    private func stopPlayback() {
+        guard panel.playback != .off else { return }
+        waitingForLive = nil
+        computerAudio.stop()
+        panel.playback = .off
+        if !panel.busy { panel.status = ""; panel.clearMessage() }
+    }
+
+    private func beginDictation(_ position: CaptionPosition?) {
+        guard !panel.busy || cancelling else { warning("Завершите задачу перед диктовкой."); return }
+        guard OfflineSpeech.available(voice.language) else {
+            voice.stop()
+            warning("Для диктовки выберите русский или английский с локальной моделью.")
+            return
+        }
+        if !panel.isVisible { panel.show() }
+        panel.releaseFocus()
+        panel.clearMessage()
+        cancelPreview()
+        translator.stop()
+        panel.dictating = true
+        if let position = position { panel.microphonePlacement.choose(position) }
+        dictation = DictationTranscript(language: voice.language)
+        dictationExpiry?.invalidate()
+        dictationExpiry = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self = self, let count = self.dictation?.text.lines.count else { return }
+            self.dictation?.expire(now: ProcessInfo.processInfo.systemUptime)
+            if self.dictation?.text.lines.count != count { self.renderCaptions() }
+        }
+        voice.startDictation()
+        renderCaptions()
+    }
+
+    private func invalidateCaptionRequest() {
+        captionRevision &+= 1
+        deferredCaptions = nil
+    }
+
+    private var captionState: CaptionState {
+        CaptionState(revision: captionRevision, listening: panel.playback == .listening,
+                     visible: captionsEnabled, language: playbackLanguage, pair: translation,
+                     position: panel.videoPlacement.position, english: OfflineSpeech.available("en-US"),
+                     russian: OfflineSpeech.available("ru-RU"), toRussian: translator.available(.toRussian),
+                     toEnglish: translator.available(.toEnglish))
+    }
+
+    private func handleCaptionRequest(_ event: Event) -> String {
+        guard panel.isVisible, panel.busy, !cancelling, !holding, !voice.dictating,
+              panel.playback != .starting, panel.live != .starting, event.revision == captionRevision,
+              let mode = event.mode, let position = event.position,
+              let request = CaptionRequest.fromPanelTool(mode: mode, placement: position)
+        else { return "stale" }
+        let decision = captionState.decision(request, notes: notes.recording || notes.saving)
+        switch decision {
+        case .apply:
+            // LIVE and computer audio are already authorized. Only change
+            // presentation. Do not send the video speech through submit().
+            setCaptions(request)
+            if case .translate(let pair) = request.action, translator.pair != pair { return "unavailable" }
+            return "applied"
+        case .consent, .switching:
+            // The normal native consent dialog or a language change may
+            // restart the session. Only proceed on a successful, current turn.
+            invalidateCaptionRequest()
+            deferredCaptions = request
+        default: break
+        }
+        return decision.rawValue
+    }
+
+    private func setCaptions(_ request: CaptionRequest) {
+        invalidateCaptionRequest()
+        switch request.action {
+        case .listen:
+            cancelCheck()
+            if notes.recording { notes.finish() }
+            if voice.requested { voice.stop() }
+            if panel.playback == .off { enablePlayback() }
+            else { setCaptions(.hide) }
+            return
+        case .microphone:
+            beginDictation(request.position)
+            return
+        case .moveReply:
+            if let position = request.position {
+                panel.replyPlacement.choose(position)
+                panel.placeFeedback()
+            }
+            return
+        case .move:
+            if let position = request.position {
+                panel.captionPlacement.choose(position)
+                renderCaptions(expanded: false)
+            }
+            return
+        case .hide:
+            captionsEnabled = false
+            translation = nil
+            translator.stop()
+            if voice.dictating { voice.stop() }
+            panel.clearCaptions()
+            return
+        case .history:
+            captionsEnabled = true
+            renderCaptions(expanded: true)
+            return
+        case .show, .original, .translate: break
+        }
+        let pair: VideoTranslation?
+        if case .translate(let requested) = request.action {
+            guard translator.available(requested) && OfflineSpeech.available(requested.source) else {
+                warning("Для перевода нужна сборка с локальными моделями --offline-translation.")
+                return
+            }
+            pair = requested
+        } else {
+            pair = nil
+        }
+        if request.action == .original && panel.playback == .off { return }
+        if let position = request.position { panel.videoPlacement.choose(position) }
+        if panel.playback == .off {
+            guard !panel.busy else { warning("Включите звук видео после завершения задачи."); return }
+            enablePlayback(show: true, translate: pair)
+            return
+        }
+        guard panel.playback == .listening else { return }
+        let selected = pair?.source ?? playbackLanguage
+        guard selected == playbackLanguage || !panel.busy else {
+            warning("Сменить язык видео можно после завершения задачи.")
+            return
+        }
+        if voice.dictating { voice.stop() }
+        if pair != nil { settings.set(selected, forKey: "playbackLanguage") }
+        if selected != playbackLanguage {
+            stopPlayback()
+            playbackLanguage = selected
+            captionsEnabled = true
+            translation = pair
+            startPlayback()
+        } else {
+            captionsEnabled = true
+            if pair != translation { translator.stop() }
+            translation = pair
+            renderCaptions(expanded: false)
+        }
+    }
+
+    private func renderCaptions(expanded: Bool? = nil) {
+        if let dictation = dictation {
+            panel.showCaptions(dictation.text, source: .microphone, expanded: expanded)
+            return
+        }
+        guard captionsEnabled, let transcript = computerAudio.current else { return }
+        if let pair = translation {
+            translator.start(pair)
+            guard translation == pair else { return }
+            let display = translator.render(transcript)
+            guard translation == pair else { return }
+            panel.showCaptions(display, source: .translation(pair), expanded: expanded)
+        } else {
+            panel.showCaptions(transcript, expanded: expanded)
+        }
+    }
+
+    // The local stream requires an explicit menu action and a visible panel.
+    // It never survives a quit, a hidden panel or a change of sharing scope.
+    private func enableLive() {
+        guard !panel.busy, panel.live == .off, listing == nil else { return }
+        voice.stop()
+        panel.show()
+        guard CGPreflightScreenCaptureAccess() else {
+            warning("Откройте «Доступ к экрану и управлению…» в меню слева и разрешите Codex Vision запись экрана.")
+            return
+        }
+        guard approve("Постоянно видеть экран?",
+            "Пока виден LIVE, Mac обновляет кадр всех мониторов в памяти. Между задачами кадры остаются на Mac. Codex получает экран с командой и при выполнении шагов. В режиме управления с быстрыми командами он может дополнительно получить активное окно. Это расходует лимит и может раскрыть личные данные. По запросу можно увидеть и перекрытое окно.\n\nДля остановки нажмите LIVE или дважды Esc.",
+            action: "Включить") else { return }
+        beginLive()
+    }
+
+    private func beginLive() {
+        guard panel.isVisible, !panel.busy, session.start(guide: guide) else { return }
+        if panel.hoverInput && panel.field.stringValue.isEmpty { panel.releaseFocus() }
+        recap?.invalidate()
+        sharedDisplays = displays
+        setScope("desktop")
+        panel.live = .starting
+        panel.status = "Подключаю экран…"
+        tray.button?.image = symbol("display", 15, .semibold)
+        tray.button?.toolTip = "Codex Vision · LIVE"
+        session.startLive()
+    }
+
+    private func endLive(silent: Bool = false) {
+        guard panel.live != .off else { return }
+        stopPlayback()
+        // Close the private pipe before dismissing the indicator. Any late
+        // events from the previous process are ignored by Session.accept.
+        session.close()
+        connected = false
+        waitingForLive = nil
+        sharedDisplays.removeAll()
+        listing = nil
+        questionAfterPick = nil
+        cancelPreview()
+        voice.stop()
+        panel.live = .off
+        tray.button?.image = symbol("cursorarrow.rays", 15, .semibold)
+        finishTask()
+        setScope("")
+        if !silent { panel.display("Трансляция остановлена.") }
+    }
+
+    private func enableDesktop() -> Bool {
+        if scope == "desktop" { return true }
+        voice.stop()
+        guard approve("Показывать рабочий стол и другие окна?",
+                      "При запросах к модели Codex получит снимок всех мониторов и список открытых окон. Для запрошенного приложения он сможет получить отдельный снимок, даже если окно перекрыто. На экране могут быть личные данные. Режим действует до скрытия панели или смены области.",
+                      action: "Показать") else { return false }
+        setScope("desktop")
+        return true
+    }
+
+    private func requestWindows(_ kind: ScreenRequest, question: String? = nil) {
+        guard !panel.busy, listing == nil else { return }
+        if kind == .editorView || kind == .none { voice.stop() }
+        if !panel.isVisible { panel.show() }
+        guard session.start(guide: guide) else { return }
+        listing = kind
+        questionAfterPick = question
+        panel.status = "Ищу окна…"
+        session.listWindows()
+    }
+
+    private func handleWindows(_ windows: [PanelWindow]) {
+        guard let request = listing else { return }
+        listing = nil
+        panel.status = ""
+        guard !panel.busy, panel.isVisible else { questionAfterPick = nil; return }
+        let editor = request == .editorStatus || request == .editorView
+        let entries = editor ? windows.filter { $0.isEditor } : windows
+        guard !entries.isEmpty else {
+            questionAfterPick = nil
+            warning(editor ? "Не нашёл окон Visual Studio Code в списке macOS. Откройте или разверните окно редактора." : "macOS не вернула доступных окон.")
+            return
+        }
+        if request == .inventory || request == .editorStatus {
+            let groups = Dictionary(grouping: entries, by: { $0.app })
+            let lines = groups.keys.sorted().map { app -> String in
+                let group = groups[app]!
+                let suffix = group.allSatisfy { $0.on_screen == false } ? " · вне текущего экрана" : ""
+                return app + (group.count > 1 ? " (\(group.count))" : "") + suffix
+            }
+            let lead = editor ? "VS Code открыт. " : ""
+            panel.display(lead + lines.joined(separator: "\n") + "\n\nДля просмотра выберите «Выбрать окно…» в меню слева.")
+            return
+        }
+        let choices = NSMenu()
+        let header = NSMenuItem(title: "Выберите окно для Codex", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        choices.addItem(header)
+        choices.addItem(.separator())
+        for w in entries {
+            let item = NSMenuItem(title: w.name, action: #selector(pickWindow(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = w
+            item.state = w.id == scope ? .on : .off
+            choices.addItem(item)
+        }
+        if !choices.popUp(positioning: nil, at: NSPoint(x: -4, y: -8), in: panel.menuButton) {
+            questionAfterPick = nil
+        }
+    }
+
+    @objc private func pickWindow(_ sender: NSMenuItem) {
+        guard let w = sender.representedObject as? PanelWindow, !panel.busy else { return }
+        let question = questionAfterPick
+        questionAfterPick = nil
+        let caveat = w.on_screen == false ? " Окно вне текущего экрана. macOS может вернуть последний кадр или не показать содержимое." : ""
+        guard approve("Показать Codex окно \(w.app)?", "При запросе к модели будет передан отдельный снимок выбранного окна. Переключать приложения для просмотра не требуется.\(caveat)", action: "Выбрать") else { return }
+        setScope(w.id, name: w.app)
+        if let text = question { submit(text, routed: true) }
+        else { panel.show(focus: true) }
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        menu.autoenablesItems = false
+        func item(_ title: String, _ id: String, checked: Bool = false, enabled: Bool = true, in parent: NSMenu? = nil) {
+            let item = NSMenuItem(title: title, action: #selector(choose(_:)), keyEquivalent: "")
+            item.representedObject = id
+            item.target = self
+            item.state = checked ? .on : .off
+            item.isEnabled = enabled
+            (parent ?? menu).addItem(item)
+        }
+        func submenu(_ title: String) -> NSMenu {
+            let row = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let list = NSMenu()
+            list.autoenablesItems = false
+            row.submenu = list
+            menu.addItem(row)
+            return list
+        }
+        func header(_ text: String) {
+            menu.addItem(.separator())
+            item(text, "-", enabled: false)
+        }
+        item("Codex Vision     \(shortcuts.label)", "show")
+        if panel.busy { item("Уточнить текстом", "edit") }
+        item(voice.requested ? "Выключить микрофон    ⌘D" : "Говорить    ⌘D", "mic")
+        if panel.busy || voice.requested { item("Остановить    Esc Esc", "stop") }
+        header("Что видит Codex")
+        item(panel.live == .off ? "Постоянно видеть экран…" : "Остановить трансляцию", "live",
+             checked: panel.live != .off, enabled: panel.live != .off || (!panel.busy && listing == nil))
+        item(panel.playback == .off ? "Слышать звук компьютера…" : "Перестать слушать компьютер", "playback",
+             checked: panel.playback != .off,
+             enabled: panel.playback != .off || (!panel.busy && panel.live != .starting && listing == nil))
+        let playbackSettings = submenu("Язык видео")
+        for (locale, title) in [("ru-RU", "Русский"), ("en-US", "English")] {
+            item(title, "video-" + locale, checked: playbackLanguage == locale,
+                 enabled: !panel.busy && panel.playback != .starting && OfflineSpeech.available(locale), in: playbackSettings)
+        }
+        let analysis = submenu("Заметки и проверка фактов")
+        let heard = panel.playback == .listening
+        item(notes.recording ? "Сохранить и закончить заметки" : "Вести заметки в Документах", "notes",
+             checked: notes.recording, enabled: notes.recording || (!notes.saving && !panel.busy && panel.playback != .starting), in: analysis)
+        item("Конспект за последнюю минуту", "summarize", enabled: heard && !notes.recording && !notes.saving, in: analysis)
+        item("Показать заметки", "showNotes", enabled: notes.location != nil, in: analysis)
+        item("Это правда?", "check", enabled: heard && !panel.busy, in: analysis)
+        item("Проверить с источниками", "sources", enabled: heard && !panel.busy, in: analysis)
+        let captions = submenu("Субтитры и перевод")
+        item(voice.dictating ? "Остановить диктовку" : "Выводить мою речь", "dictate",
+             checked: voice.dictating, enabled: !panel.busy && OfflineSpeech.available(voice.language), in: captions)
+        item("Субтитры на языке видео", "original", checked: panel.playback == .listening &&
+             captionsEnabled && !voice.dictating && translation == nil, enabled: panel.playback != .starting, in: captions)
+        for pair in VideoTranslation.allCases {
+            item(pair.name, "translate-" + pair.rawValue, checked: !voice.dictating && captionsEnabled && translation == pair,
+                 enabled: translator.available(pair) && panel.playback != .starting &&
+                    (!panel.busy || playbackLanguage == pair.source), in: captions)
+        }
+        let placement = submenu("Где показывать текст")
+        for position in CaptionPosition.allCases {
+            item(position.rawValue, "caption-" + position.rawValue,
+                 checked: panel.captionPlacement.position == position && panel.captionPlacement.anchor.manual == nil, in: placement)
+        }
+        if voice.dictating {
+            item("Показать расшифровку", "captions")
+        } else if panel.playback == .listening {
+            item("Живые субтитры", "subtitleToggle", checked: captionsEnabled)
+            item("Показать расшифровку", "captions")
+        }
+        item("Активное окно", "active", checked: scope.isEmpty, enabled: !panel.busy)
+        item("Весь рабочий стол и окна…", "desktop", checked: scope == "desktop" && panel.live == .off, enabled: !panel.busy)
+        item("Выбрать окно…", "chooseWindow", checked: !scope.isEmpty && scope != "desktop", enabled: !panel.busy)
+        item("Какие окна открыты?", "windows", enabled: !panel.busy)
+        header("Работа с приложениями")
+        item("Только подсказки", "guide", checked: guide, enabled: !panel.busy)
+        item("Управлять Mac…", "assist", checked: !guide, enabled: !panel.busy)
+        item("Быстрые команды на Mac", "quick", checked: quick, enabled: !panel.busy)
+        item("Обновлять кадр во время задачи…", "feed", checked: feed || panel.live != .off,
+             enabled: !panel.busy && panel.live == .off)
+        if offline != nil { item("Codex недоступен · только быстрые команды", "-", enabled: false) }
+        if !models.isEmpty {
+            header("Codex")
+            let modelItem = NSMenuItem(title: model, action: nil, keyEquivalent: "")
+            let submenu = NSMenu()
+            for name in models.keys.sorted(by: >) {
+                let choice = NSMenuItem(title: name, action: #selector(selectModel(_:)), keyEquivalent: "")
+                choice.target = self
+                choice.state = name == model ? .on : .off
+                submenu.addItem(choice)
+            }
+            modelItem.submenu = submenu
+            modelItem.isEnabled = !panel.busy
+            menu.addItem(modelItem)
+            item("Приоритетная обработка…", "priority", checked: priority, enabled: !panel.busy && models[model] == true)
+        }
+        menu.addItem(.separator())
+        let speeds = submenu("Скорость курсора")
+        for (id, name) in [("smooth","Плавно"), ("fast","Обычно"), ("rapid","Быстро")] {
+            item(name, id, checked: speed == id, enabled: !panel.busy, in: speeds)
+        }
+        let speech = submenu("Распознавание речи")
+        item(OfflineSpeech.available("ru-RU") ? "Русский · на Mac" : "Русский", "ru-RU", checked: voice.language == "ru-RU", in: speech)
+        item(OfflineSpeech.available("en-US") ? "English · на Mac" : "English", "en-US", checked: voice.language == "en-US", in: speech)
+        item("Разрешить распознавание у Apple…", "apple", checked: voice.allowAppleService, in: speech)
+        let positions = submenu("Расположение")
+        item("Показывать ввод при наведении", "hoverInput", checked: panel.hoverInput, in: positions)
+        positions.addItem(.separator())
+        for (id,name) in [("left","Слева"),("center","По центру"),("right","Справа")] {
+            item(name, id, checked: panel.position == id, in: positions)
+        }
+        menu.addItem(.separator())
+        item("Доступ к экрану и управлению…", "permissions", enabled: !panel.busy)
+        if !CGPreflightListenEventAccess() && !AXIsProcessTrusted() {
+            item("Разрешить вызов по Fn…", "fn", enabled: !panel.busy)
+        }
+        item("Очистить подсказки", "clear")
+        item("Новый диалог", "reset", enabled: !panel.busy)
+        item("Скрыть панель", "hide")
+        item("Завершить Codex Vision", "quit")
+    }
+
+    private func approve(_ title: String, _ body: String, action: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = body
+        alert.addButton(withTitle: "Отмена")
+        alert.addButton(withTitle: action)
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    @objc private func selectModel(_ sender: NSMenuItem) {
+        guard !panel.busy, models[sender.title] != nil else { return }
+        model = sender.title
+        priority = false
+    }
+
+    @objc private func choose(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        if id.hasPrefix("caption-"), let position = CaptionPosition(rawValue: String(id.dropFirst(8))) {
+            setCaptions(CaptionRequest(.move, position))
+            return
+        }
+        if id.hasPrefix("translate-"), let pair = VideoTranslation(rawValue: String(id.dropFirst(10))) {
+            setCaptions(CaptionRequest(.translate(pair)))
+            return
+        }
+        switch id {
+        case "live": if panel.live == .off { enableLive() } else { endLive() }
+        case "playback": if panel.playback == .off { enablePlayback() } else { stopPlayback() }
+        case "notes": handleMedia(notes.recording ? .finishNotes : .startNotes)
+        case "summarize": handleMedia(.summarize)
+        case "showNotes": handleMedia(.showNotes)
+        case "check": handleMedia(.check)
+        case "sources": handleMedia(.sources)
+        case "dictate": if voice.dictating { voice.stop() } else { beginDictation(nil) }
+        case "original": setCaptions(.show)
+        case "subtitleToggle":
+            if captionsEnabled { setCaptions(.hide) }
+            else { setCaptions(.show) }
+        case "captions": setCaptions(.history)
+        case "video-ru-RU", "video-en-US":
+            let language = String(id.dropFirst("video-".count))
+            guard !panel.busy, language != playbackLanguage, OfflineSpeech.available(language) else { return }
+            playbackLanguage = language
+            settings.set(language, forKey: "playbackLanguage")
+            if panel.playback == .listening {
+                stopPlayback()
+                startPlayback()
+            }
+        case "active": endLive(silent: true); voice.stop(); setScope(""); present()
+        case "desktop": endLive(silent: true); if enableDesktop() { present() }
+        case "chooseWindow": endLive(silent: true); requestWindows(.none)
+        case "windows": requestWindows(.inventory)
+        case "show": present()
+        case "edit": shortcuts.edit()
+        case "hide": hide()
+        case "mic":
+            if !panel.isVisible { panel.show() }
+            toggleVoice()
+        case "stop": stop()
+        case "quit": NSApp.terminate(nil)
+        case "clear": overlay.clear(); panel.clearMessage()
+        case "fn":
+            let allowed = CGRequestListenEventAccess()
+            panel.show()
+            panel.display(allowed ? "Для вызова панели нажмите и отпустите Fn." :
+                "Разрешите Codex Vision отслеживание ввода в настройках конфиденциальности macOS. Затем перезапустите панель.")
+        case "permissions":
+            voice.stop()
+            if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
+            if !AXIsProcessTrusted() {
+                let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+                _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+            }
+            panel.show()
+            let screen = CGPreflightScreenCaptureAccess()
+            let ax = AXIsProcessTrusted()
+            let status = "Доступ приложения к экрану — \(screen ? "есть" : "не выдан"). Универсальный доступ — \(ax ? "есть" : "не выдан")."
+            let next = screen && ax
+                ? (guide ? "Для кликов выберите «Управлять Mac…» в меню слева." : "Включено управление Mac.")
+                : "После выдачи прав перезапустите панель. Если доступ уже включён, удалите Codex Vision из нужного списка и добавьте текущую сборку снова."
+            panel.display(status + " Доступ к микрофону — " + Voice.microphoneAccess + ".\n\n" + next)
+        case "guide", "assist", "reset":
+            if (id == "guide" && guide) || (id == "assist" && !guide) { return }
+            if id == "assist" && guide {
+                voice.stop()
+                guard let config = Session.config else {
+                    panel.show()
+                    warning("Не найден локальный конфиг assist. Откройте раздел Live в README.")
+                    return
+                }
+                let sound = panel.playback == .off ? "" : "Панель перестанет слушать звук компьютера.\n\n"
+                guard approve("Разрешить управление Mac?", sound + "Будут действовать список приложений, лимиты и правила подтверждения из \(config). Если подтверждения выключены, действия могут выполняться сразу. Дважды нажмите Esc для остановки.", action: "Разрешить") else { return }
+                stopPlayback()
+            }
+            if id != "reset" {
+                guide = id == "guide"
+                if panel.isVisible && panel.live == .running && sharedDisplays == displays {
+                    // Changing input policy replaces the helper. Keep the
+                    // user's existing sharing scope and the red stop control.
+                    voice.stop()
+                    session.close()
+                    connected = false
+                    panel.guide = guide
+                    panel.live = .starting
+                    beginLive()
+                    return
+                }
+            }
+            hide()
+            panel.guide = guide
+            panel.show(focus: true)
+            session.start(guide: guide)
+        case "quick":
+            quick.toggle()
+            settings.set(!quick, forKey: "disableQuick")
+        case "priority":
+            if !priority && !approve("Включить приоритет Codex?", "Модель может отвечать быстрее, но доступный лимит может расходоваться быстрее. Параметр действует до смены модели или выхода из приложения.", action: "Включить") { return }
+            priority.toggle()
+        case "feed":
+            if !feed && !approve("Обновлять кадр во время задачи?", "При обращении к модели в Codex уйдёт снимок выбранной области. Затем при изменениях могут уйти ещё кадры, всего до 12 автоматических снимков за задачу. Это расходует лимит Codex. В кадр могут попасть личные данные.", action: "Включить") { return }
+            feed.toggle()
+            settings.set(feed, forKey: "feed")
+        case "smooth","fast","rapid":
+            speed = id
+            voice.rapid = speed == "rapid"
+            settings.set(id, forKey: "speed")
+        case "ru-RU","en-US":
+            voice.stop()
+            voice.language = id
+            settings.set(id, forKey: "language")
+        case "apple":
+            voice.stop()
+            if !voice.allowAppleService && !approve("Разрешить обработку речи у Apple?", "macOS сможет отправлять звук в службу распознавания речи Apple. В Codex передаётся текст команды.", action: "Разрешить") { return }
+            voice.allowAppleService.toggle()
+            settings.set(voice.allowAppleService, forKey: "appleSpeech")
+        case "hoverInput":
+            panel.hoverInput.toggle()
+            settings.set(!panel.hoverInput, forKey: "pinInput")
+        case "left","center","right":
+            panel.position = id
+            settings.set(id, forKey: "position")
+            panel.show()
+        default: break
+        }
+    }
+}

@@ -45,7 +45,7 @@ func (d *Desktop) ReadUI(ctx context.Context, w platform.Window, maxNodes int) (
 	if err := ctx.Err(); err != nil {
 		return out, err
 	}
-	if err := d.permissionState().AccessibilityError(); err != nil {
+	if err := d.actionPermissions(false).AccessibilityError(); err != nil {
 		return out, err
 	}
 	if maxNodes < 1 || maxNodes > 2000 {
@@ -118,7 +118,7 @@ func (d *Desktop) ReadControls(ctx context.Context, w platform.Window, maxNodes 
 	if err := ctx.Err(); err != nil {
 		return out, err
 	}
-	if err := d.permissionState().AccessibilityError(); err != nil {
+	if err := d.actionPermissions(false).AccessibilityError(); err != nil {
 		return out, err
 	}
 	if maxNodes < 1 || maxNodes > 2000 {
@@ -139,7 +139,7 @@ func (d *Desktop) ReadUIContext(ctx context.Context, w platform.Window) (platfor
 	if err := ctx.Err(); err != nil {
 		return out, err
 	}
-	if err := d.permissionState().AccessibilityError(); err != nil {
+	if err := d.actionPermissions(false).AccessibilityError(); err != nil {
 		return out, err
 	}
 	native, err := d.uiWindow(ctx, w)

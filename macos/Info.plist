@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>Codex Vision</string>
+    <key>CFBundleDisplayName</key><string>Codex Vision</string>
+    <key>CFBundleIdentifier</key><string>local.codexvision.panel</string>
+    <key>CFBundleExecutable</key><string>Codex Vision</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.5.4</string>
+    <key>CFBundleVersion</key><string>12</string>
+    <key>CFBundleIconFile</key><string>Vision</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>LSUIElement</key><true/>
+    <key>LSMultipleInstancesProhibited</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Микрофон нужен для голосовых команд и показа вашей речи на экране. Он включается только по вашему запросу.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Для вопросов о видео Codex Vision распознаёт речь из звука компьютера на этом Mac. Включается отдельно в LIVE.</string>
+    <key>NSInputMonitoringUsageDescription</key>
+    <string>Codex Vision отслеживает одиночное нажатие Fn, двойное Esc и перехват управления. Содержимое клавиш не записывается.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Речь преобразуется в текст команды для Codex. По умолчанию распознавание выполняется на Mac.</string>
+</dict>
+</plist>

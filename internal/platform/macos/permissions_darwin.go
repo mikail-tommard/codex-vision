@@ -23,9 +23,7 @@ func tri(v C.int) *bool {
 	b := v == 1
 	return &b
 }
-func nativePermissionState() PermissionState {
-	var s C.cv_permission_state
-	C.cv_read_permissions(&s)
+func permissionSnapshot(s C.cv_permission_state) PermissionState {
 	out := PermissionState{AccessibilityPermission: s.accessibility_permission == 1, PostEventPermission: s.post_event_permission == 1, ScreenCapturePermission: s.screen_capture_permission == 1, SessionAvailable: s.session_available == 1, OnConsole: tri(s.on_console), LoginDone: tri(s.login_done), ScreenLocked: tri(s.screen_locked), LockIndicatorPresent: s.lock_indicator_present == 1, EffectiveUID: uint32(s.effective_uid)}
 	if s.session_uid_known == 1 {
 		uid := uint32(s.session_uid)
@@ -37,7 +35,24 @@ func (d *Desktop) permissionState() PermissionState {
 	if d.readPermissions != nil {
 		return d.readPermissions()
 	}
-	return nativePermissionState()
+	var s C.cv_permission_state
+	C.cv_read_permissions(&s)
+	return permissionSnapshot(s)
+}
+
+// All events still require fresh post-event authorization. AX-only calls
+// never use this result to authorize an event or a screen capture.
+func (d *Desktop) actionPermissions(postEvents bool) PermissionState {
+	if d.readPermissions != nil {
+		return d.readPermissions()
+	}
+	var s C.cv_permission_state
+	var post C.int
+	if postEvents {
+		post = 1
+	}
+	C.cv_read_action_permissions(&s, post)
+	return permissionSnapshot(s)
 }
 func (d *Desktop) requestAccessibility() {
 	if d.requestPermission != nil {

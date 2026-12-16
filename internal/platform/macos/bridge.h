@@ -1,9 +1,17 @@
 #include <stddef.h>
 #include <stdint.h>
+int cv_start_background_app(void);
+void cv_service_app_events(void);
 char *cv_monitors(void);
 char *cv_windows(int active);
 typedef struct { int x, y, width, height; } cv_capture_rect;
-int cv_capture(uint32_t display, cv_capture_rect expected, cv_capture_rect region, int timeout_ms, void **bytes, size_t *length, char **error);
+int cv_capture(uint32_t display, cv_capture_rect expected, cv_capture_rect region, int timeout_ms, unsigned char *rgba, size_t length, char **error);
+int cv_capture_window(uint32_t window, int pid, cv_capture_rect bounds, int timeout_ms, unsigned char *rgba, size_t length, char **error);
+int cv_stream_authorized(void);
+void *cv_stream_start(uint32_t display, cv_capture_rect expected);
+int64_t cv_stream_revision(void *token);
+int64_t cv_stream_copy(void *token, unsigned char *rgba, size_t length, int stride);
+void cv_stream_close(void *token);
 int cv_event(int kind, double x, double y, int delta, int horizontal, uint32_t window, int pid, char **error);
 int cv_focus(uint32_t window, char **error);
 
@@ -26,6 +34,7 @@ typedef struct {
  unsigned int effective_uid;
 } cv_permission_state;
 void cv_read_permissions(cv_permission_state *state);
+void cv_read_action_permissions(cv_permission_state *state, int post_events);
 void cv_request_accessibility(void);
 char *cv_process_identity(void);
 

@@ -33,3 +33,38 @@ func TestImageEncodingAndResize(t *testing.T) {
 		t.Fatal("pixel budget")
 	}
 }
+
+func TestNativeResizeIdenticalToGeneric(t *testing.T) {
+	parent := image.NewRGBA(image.Rect(-20, -40, 199, 101))
+	for i := range parent.Pix {
+		parent.Pix[i] = byte(i * 151)
+	}
+	im := parent.SubImage(image.Rect(-11, 4, 137, 95))
+	for _, format := range []string{"jpeg", "png"} {
+		for _, width := range []int{1, 3, 73, 147} {
+			generic := struct{ image.Image }{im}
+			want, _, _, _, err := Encode(t.Context(), generic, format, 85, width)
+			got, _, _, _, err2 := Encode(t.Context(), im, format, 85, width)
+			if err != nil || err2 != nil || !bytes.Equal(got, want) {
+				t.Fatalf("changed pixels: %s %d", format, width)
+			}
+		}
+	}
+}
+
+func BenchmarkPanelResize(b *testing.B) {
+	im := image.NewRGBA(image.Rect(0, 0, 2560, 1440))
+	for i := range im.Pix {
+		im.Pix[i] = byte(i / 11)
+	}
+	for _, w := range []int{960, 1280, 1920} {
+		b.Run(map[int]string{960: "overview", 1280: "window", 1920: "desktop"}[w], func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, _, _, _, err := Encode(b.Context(), im, "jpeg", 85, w); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

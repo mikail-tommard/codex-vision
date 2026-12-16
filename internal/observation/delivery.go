@@ -18,6 +18,37 @@ type frameDelivery struct {
 	quality, maxWidth int
 }
 
+// FocusedFrame samples the existing task capture without advancing the MCP
+// delta base. A changed focus or revocation during encoding discards the frame.
+func (m *Manager) FocusedFrame(ctx context.Context, id string, focus, after uint64) (*Frame, error) {
+	m.mu.Lock()
+	current := func() bool {
+		return id != "" && m.status.ID == id && m.status.Mode == "task" &&
+			m.status.State == "running" && m.status.FocusVersion == focus &&
+			m.opts.WatchRegion != nil && m.latest != nil && m.latest.Sequence > after
+	}
+	if !current() {
+		m.mu.Unlock()
+		return nil, nil
+	}
+	plan := focusedDelivery(m.latest, m.opts)
+	m.mu.Unlock()
+	frame, err := plan.render(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.check(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !current() || m.latest.Bounds != plan.frame.Bounds || ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	m.status.ImagesReturned++
+	return frame, nil
+}
+
 func focusedDelivery(frame *Frame, o Options) frameDelivery {
 	full := *frame
 	full.Diagnostics = copyDiagnostic(frame.Diagnostics)
@@ -71,6 +102,39 @@ func (m *Manager) regionDelivery(after uint64) frameDelivery {
 	full.BaseSequence = base
 	full.Kind = kind
 	return plan
+}
+
+// Prefer native pixels around a small stable edit. Keep a generous margin,
+// never extend past the watched window, and keep the original frame for
+// broad changes or if a detail would cost as many pixels as the whole image.
+func (p frameDelivery) renderAction(ctx context.Context, source image.Image, change image.Rectangle) (*Frame, error) {
+	f := p.frame
+	area := p.selected
+	change = change.Intersect(area)
+	if source == nil || change.Empty() || source.Bounds().Size() != image.Pt(f.Bounds.Width, f.Bounds.Height) {
+		return p.render(ctx)
+	}
+	w, h := min(area.Dx(), max(720, change.Dx()+320)), min(area.Dy(), max(448, change.Dy()+240))
+	if w > p.maxWidth || int64(w)*int64(h)*100 >= int64(f.Width)*int64(f.Height)*55 {
+		return p.render(ctx)
+	}
+	x := max(area.Min.X, min(area.Max.X-w, (change.Min.X+change.Max.X-w)/2))
+	y := max(area.Min.Y, min(area.Max.Y-h, (change.Min.Y+change.Max.Y-h)/2))
+	rect := image.Rect(x, y, x+w, y+h)
+	if !rect.In(area) || !change.In(rect) {
+		return p.render(ctx)
+	}
+	im := cropImage(source, rect.Add(source.Bounds().Min))
+	f.Bounds.X += x
+	f.Bounds.Y += y
+	f.Bounds.Width, f.Bounds.Height = w, h
+	if f.Cursor != nil && f.Bounds.Contains(f.Cursor.X, f.Cursor.Y) {
+		im = vision.WithCursorMarker(im, f.Cursor.X-f.Bounds.X, f.Cursor.Y-f.Bounds.Y)
+	}
+	var err error
+	f.Kind = "detail"
+	f.Data, f.MIME, f.Width, f.Height, err = vision.Encode(ctx, im, "jpeg", max(85, p.quality), p.maxWidth)
+	return &f, err
 }
 
 // Decode once, then encode directly from the selected pixels at delivery size.

@@ -8,6 +8,15 @@ type fingerprint struct {
 	rgb           []byte
 }
 
+// VisualSample is a small comparison grid. It is not a deliverable image.
+// Compare to the last delivered frame, so small changes can accumulate.
+type VisualSample struct{ grid fingerprint }
+
+func SampleVisual(src image.Image) VisualSample { return VisualSample{signature(src)} }
+func (s VisualSample) ChangedFrom(other VisualSample) bool {
+	return difference(other.grid, s.grid) >= 0.0004
+}
+
 func signature(src image.Image, masks ...image.Rectangle) fingerprint {
 	b := src.Bounds()
 	w, h := min(b.Dx(), 320), min(b.Dy(), 180)

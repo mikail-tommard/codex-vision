@@ -243,7 +243,13 @@ func (v *Service) runDesktopBatch(ctx context.Context, a DesktopBatchArgs, befor
 	var pointerMS int64
 	var delayMS int64
 	pointerSteps := 0
-	interaction, status, frame, err := v.Observer.ActAndWait(ctx, a.ID, observation.ActionWaitOptions{Settle: time.Duration(a.SettleMS) * time.Millisecond, Wait: time.Duration(a.WaitMS) * time.Millisecond, Ready: readyCheck, SingleChange: a.WaitFor == "change", MetadataOnReady: a.ResultMode == "auto", SuppressTimeoutImage: !a.ImageOnTimeout}, func(ctx context.Context) error {
+	interaction, status, frame, err := v.Observer.ActAndWait(ctx, a.ID, observation.ActionWaitOptions{
+		Interactive: v.ForegroundCapture && a.Motion == "rapid",
+		FocusDetail: v.ForegroundCapture && beforeStep != nil && a.Motion == "rapid" && a.ResultMode == "auto",
+		Settle:      time.Duration(a.SettleMS) * time.Millisecond, Wait: time.Duration(a.WaitMS) * time.Millisecond,
+		Ready: readyCheck, SingleChange: a.WaitFor == "change", MetadataOnReady: a.ResultMode == "auto",
+		SuppressTimeoutImage: !a.ImageOnTimeout,
+	}, func(ctx context.Context) error {
 		for index, step := range steps {
 			if delay := a.Steps[index].DelayBeforeMS; delay > 0 {
 				started := time.Now()

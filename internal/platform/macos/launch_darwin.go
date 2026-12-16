@@ -42,7 +42,7 @@ func (d *Desktop) launch(ctx context.Context, a platform.Action) error {
 		if err := waitCtx.Err(); err != nil {
 			return fmt.Errorf("application launch requested but foreground not confirmed for %q; observed %s: %w", a.Process, observed, err)
 		}
-		if err := d.permissionState().AccessibilityError(); err != nil {
+		if err := d.actionPermissions(false).AccessibilityError(); err != nil {
 			return err
 		}
 		w, err := d.Active(waitCtx)
