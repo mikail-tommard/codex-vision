@@ -20,20 +20,19 @@
 
 ## Windows
 
-Из PowerShell:
+На Windows доступен MCP-сервер. Панель Live с голосовым вводом и субтитрами пока работает только на macOS. Для Windows x64 откройте PowerShell в корне проекта.
 
 ```powershell
 .\scripts\build.ps1
-# ARM64:
-.\scripts\build.ps1 -TargetArch arm64
-Copy-Item configs/config.example.json config.json
+if (!(Test-Path .\config.json)) { Copy-Item .\configs\config.example.json .\config.json }
 .\bin\codex-vision-windows-amd64.exe --doctor
 ```
 
-Для регистрации подставьте абсолютные пути:
+Для ARM64 замените команду сборки на `.\scripts\build.ps1 -TargetArch arm64` и используйте суффикс `-arm64.exe` в командах проверки и регистрации. Для подключения сервера к Codex укажите абсолютные пути.
 
 ```powershell
-codex mcp add codex_vision -- "C:\path\codex-vision\bin\codex-vision-windows-amd64.exe" --config "C:\path\codex-vision\config.json"
+codex mcp add codex_vision -- "$PWD\bin\codex-vision-windows-amd64.exe" --config "$PWD\config.json"
+codex mcp list
 ```
 
 Координаты — физические пиксели виртуального рабочего стола, включая отрицательные начала. Backend проверяет DPI-awareness и отказывает на недоступном/защищённом desktop. UAC и ограничения Windows на фокус не обходятся. Поля macOS Accessibility и macOS app_launch недоступны.
@@ -58,7 +57,7 @@ Microsoft описывает [асинхронное завершение акт
 
 ```sh
 ./scripts/build.sh
-cp configs/config.example.json config.json
+cp -n configs/config.example.json config.json
 ./bin/codex-vision-linux-amd64 --doctor
 ```
 

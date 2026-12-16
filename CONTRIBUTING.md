@@ -8,7 +8,7 @@
 4. Обновите документацию при изменении аргументов, defaults или разрешений.
 5. Опишите изменение и фактическую проверку в pull request.
 
-Нужны Go 1.26.5+; для native macOS — CGO и Apple SDK. Python 3.11+ требуется только скрипту регистрации и его тестам.
+Нужны Go 1.26.5+, а на macOS также CGO и Apple SDK. Для скрипта регистрации и его тестов используйте Python 3.11+. Python 3 нужен и для оценки сценариев, загрузки моделей речи и проверки помощника панели.
 
 ```sh
 go test ./...
@@ -17,10 +17,18 @@ python3 -m unittest discover -s scripts -p 'test_*.py'
 python3 scripts/evaluate.py --output evaluation-report.json
 ```
 
-Проверку гонок запускайте отдельно:
+Проверку гонок запускайте отдельно.
 
 ```sh
 go test -race ./...
+```
+
+Для [панели Live](docs/live.md#проверки-и-ориентиры) на macOS 13+ можно собрать отдельную копию и проверить её на синтетических дисплеях. Это сохраняет существующее приложение в `bin` и его подпись.
+
+```sh
+./scripts/build-live.sh --stage
+CODEX_VISION_TEST_APP="$PWD/bin/live-build/Codex Vision.app" ./scripts/test-live.sh
+python3 scripts/check-live.py --stage --live
 ```
 
 ## Что проверяют тесты
