@@ -90,9 +90,6 @@ enum SpokenPanelCommands {
     }
 }
 
-// Speech authorization and audio capture start only on a microphone gesture.
-// The local helper receives text for previews and completed commands. Audio
-// buffers stay in the speech recognizer. Apple service requires separate opt-in.
 // The main thread can invalidate queued audio without waiting for Vosk.
 // Loading and processing run exclusively on the serial decoder queue.
 final class MicrophoneDecoder {
@@ -120,8 +117,9 @@ final class MicrophoneDecoder {
         }
         // A quick off/on during model loading can reuse the weights. Always
         // give a new microphone session its own phrase and silence history.
-        guard accepts(token) else { return nil }
-        return try local?.model.stream(rate: rate, rapid: rapid)
+        guard accepts(token), let stream = try local?.model.stream(rate: rate, rapid: rapid) else { return nil }
+        if language == "ru-RU" { try stream.primeMicrophone() }
+        return stream
     }
 
     func process(_ token: Int, stream: SpeechStream, pcm: [Int16], level: CGFloat,
@@ -132,6 +130,9 @@ final class MicrophoneDecoder {
     }
 }
 
+// Speech authorization and audio capture start only on a microphone gesture.
+// The local helper receives text for previews and completed commands. Audio
+// buffers stay in the speech recognizer. Apple service requires separate opt-in.
 final class Voice {
     var onText: (String) -> Void = { _ in }
     var onPhrase: (String) -> Void = { _ in }

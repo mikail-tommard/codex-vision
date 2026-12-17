@@ -114,6 +114,15 @@ final class SpeechStream {
     }
     deinit { model.release(handle) }
 
+    // At a cold start the Russian model can drop the first short word
+    // when the first buffer already contains speech. Give Vosk a quiet
+    // lead-in without advancing microphone pause or dictation timers.
+    func primeMicrophone() throws {
+        let silence = [Int16](repeating: 0, count: Int(rate / 4))
+        let result = silence.withUnsafeBufferPointer { model.accept(handle, $0.baseAddress!, Int32($0.count)) }
+        guard result >= 0 else { throw OfflineSpeech.Failure.invalidAudio }
+    }
+
     func process(_ pcm: [Int16], level: CGFloat, segmentLimit: Double = .infinity,
                  waitForPause: Bool = false, command: Bool = false) throws -> Update? {
         guard !pcm.isEmpty, pcm.count <= 262144 else { throw OfflineSpeech.Failure.invalidAudio }

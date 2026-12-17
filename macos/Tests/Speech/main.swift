@@ -95,8 +95,9 @@ print("Russian offline speech fixture passed")
 func testMicrophoneRestarts() throws {
     let decoder = MicrophoneDecoder()
     var previous: SpeechStream?
-    for token in 1...4 {
-        let name = token.isMultiple(of: 2) ? "button" : "center"
+    let names = ["screen-query", "button", "center", "screen-query"]
+    for (index, name) in names.enumerated() {
+        let token = index + 1
         let source = try AVAudioFile(forReading: samples.appendingPathComponent(name + ".aiff"))
         let format = source.processingFormat
         let start = ProcessInfo.processInfo.systemUptime
@@ -128,8 +129,10 @@ func testMicrophoneRestarts() throws {
         }
         for _ in 0...Int(format.sampleRate / 1024) { try feed([Int16](repeating: 0, count: 1024), 0) }
         let decoded = ProcessInfo.processInfo.systemUptime
-        guard completed.count == 1, name == "button" ? completed[0] == "покажи кнопку поиск" :
-            (completed[0].hasPrefix("покажи центр") && completed[0].hasSuffix("окна")) else {
+        guard completed.count == 1,
+              (name == "screen-query" && completed[0] == "что на экране") ||
+              (name == "button" && completed[0] == "покажи кнопку поиск") ||
+              (name == "center" && completed[0].hasPrefix("покажи центр") && completed[0].hasSuffix("окна")) else {
             fatalError("unexpected restart result \(completed)")
         }
         decoder.select(nil)
