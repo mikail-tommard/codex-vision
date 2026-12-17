@@ -19,6 +19,9 @@ say -v Milena -r 143 -o "$samples/figma-slow.aiff" 'Перейди на Фигм
 say -v Milena -o "$samples/figma-more.aiff" 'Перейди на Фигму и покажи слои'
 say -v Milena -o "$samples/film.aiff" 'Перейди к фильму'
 say -v Milena -o "$samples/subtitles.aiff" 'Добавь субтитры к фильму'
+say -v Milena -o "$samples/mic-toggle.aiff" 'Микрофон'
+say -v Milena -o "$samples/mic-on.aiff" 'Включи микрофон'
+say -v Milena -o "$samples/mic-off.aiff" 'Выключи микрофон'
 swiftc -O -module-cache-path "$modules" -target "$(uname -m)-apple-macosx13.0" \
     macos/OfflineSpeech.swift macos/Voice.swift macos/Tests/Speech/main.swift -o "$work/vision-speech-test"
 "$work/vision-speech-test" "$app/Contents" "$samples"

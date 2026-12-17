@@ -288,7 +288,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
 
     private func previewSpeech(_ phrase: String) {
         cancelPreview()
-        guard quick, voice.listening, !voice.dictating, !phrase.isEmpty, phrase.utf8.count <= 1024 else { return }
+        guard quick, voice.listening, !voice.dictating, !phrase.isEmpty, phrase.utf8.count <= 1024,
+              MicrophoneCommand.parse(phrase) == nil else { return }
         // Prepare routing even with LIVE running or while correcting a task.
         // This does not start a turn, capture an image or change any settings.
         draftIntent = CommandIntent(phrase, listening: panel.playback == .listening)
@@ -313,6 +314,22 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             if !session.connected { session.start(guide: guide) }
             voice.start()
         }
+    }
+
+    private func handleMicrophone(_ command: MicrophoneCommand) {
+        let enabled = command.enabled(requested: voice.requested)
+        if holding {
+            // A partial edit may already have cancelled a Mac action. Never
+            // resume that input on mute. On activation wait for spoken edits.
+            if !enabled {
+                customMessage = "Микрофон выключен. Прерванная задача остановлена."
+                stop(manual: true)
+                return
+            }
+            edit = .speech
+        }
+        if enabled != voice.requested { toggleVoice() }
+        else if !enabled && !panel.busy { panel.display("Микрофон уже выключен.") }
     }
 
     private func abandonSpeechEdit(_ message: String = "Уточнение не закончено. Я остановился. Проверьте окно и повторите команду.") {
@@ -343,6 +360,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         guard !cancelling else { warning("Остановка ещё выполняется. Дождитесь её завершения."); return }
         guard text.utf8.count <= 32768 else { warning("Слишком длинная команда. Сократите текст."); return }
         if Voice.isStop(text) { stop(); return }
+        if let command = MicrophoneCommand.parse(text) {
+            handleMicrophone(command)
+            return
+        }
         if let change = ReplyTheme.Change.parse(text) {
             if holding { stop(manual: true) }
             setTheme(change)
@@ -1101,7 +1122,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         item("Обновить", "readUsage", enabled: connected, in: limits)
         item("Спрашивать при 50% и 100%", "confirmUsage", checked: settings.bool(forKey: "confirmUsage"), in: limits)
         if panel.busy { item("Уточнить текстом", "edit") }
-        item(voice.requested ? "Выключить микрофон    ⌘D" : "Говорить    ⌘D", "mic")
+        item("Микрофон    ⌘D", "mic", checked: voice.requested)
         if panel.busy || voice.requested { item("Остановить    Esc Esc", "stop") }
         header("Что видит Codex")
         item(panel.live == .off ? "Постоянно видеть экран…" : "Остановить трансляцию", "live",

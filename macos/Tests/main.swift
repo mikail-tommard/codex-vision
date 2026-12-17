@@ -17,6 +17,37 @@ func render(_ view: NSView, _ name: String) {
 expect(Voice.isStop("Стоп!"), "Russian interruption")
 expect(Voice.isStop("Stop now."), "English interruption")
 expect(!Voice.isStop("Найди кнопку Стоп"), "stop as text")
+func testMicrophoneCommands() {
+    for (phrase, expected) in [
+        ("Микрофон", MicrophoneCommand.toggle), ("  МИКРОФОН! ", .toggle),
+        ("Включи   микрофон.", .enable), ("Микрофон, включи", .enable),
+        ("Выключи микрофон", .disable), ("Отключи микрофон!", .disable),
+        ("Microphone", .toggle), ("Turn on the microphone.", .enable), ("Mute microphone", .disable)
+    ] {
+        expect(MicrophoneCommand.parse(phrase) == expected, "microphone command " + phrase)
+        expect(!Voice.isStop(phrase), "microphone stopped LIVE")
+    }
+    for requested in [false, true] {
+        expect(MicrophoneCommand.toggle.enabled(requested: requested) != requested, "microphone toggle")
+        expect(MicrophoneCommand.enable.enabled(requested: requested), "enable muted an active microphone")
+        expect(!MicrophoneCommand.disable.enabled(requested: requested), "mute opened audio input")
+    }
+    for phrase in ["Микрофон?", "«Микрофон»", "У меня работает микрофон?", "Не включай микрофон",
+                   "Напиши «Включи микрофон»", "Включи микрофон в Zoom", "Выключи микрофон и нажми Enter",
+                   "Субтитры с микрофона", "Выводи текст с микрофона", "Покажи кнопку Микрофон",
+                   "How do I turn on the microphone?", "don't mute microphone"] {
+        expect(MicrophoneCommand.parse(phrase) == nil, "unrelated input toggled microphone " + phrase)
+    }
+    let voice = Voice()
+    var commands: [MicrophoneCommand] = []
+    voice.onPhrase = { if let mic = MicrophoneCommand.parse($0) { commands.append(mic) } }
+    voice.receiveOffline(.init(text: "микрофон", complete: false))
+    voice.receiveOffline(.init(text: "микрофон работает", complete: true))
+    expect(commands.isEmpty, "interim speech changed microphone")
+    voice.receiveOffline(.init(text: "микрофон", complete: true))
+    expect(commands == [.toggle], "missing or duplicated microphone command")
+}
+testMicrophoneCommands()
 for phrase in ["Выводи текст с видео", "Выведи текст из видео!", "показывай мне сразу текст на экране",
                "Включи субтитры", "Пиши всё, что он говорит", "выводи текст с видео в реальном времени", "Show live captions."] {
     expect(CaptionRequest.parse(phrase, listening: true) == .show, "caption command \(phrase)")
@@ -186,7 +217,8 @@ _ = dictated.receive("это моя речь", complete: true, now: 1)
 _ = dictated.receive("выводи", complete: false, now: 2)
 expect(dictated.receive("выводи в правом нижнем углу", complete: true, now: 3) == .bottomRight &&
        dictated.text.readable == "это моя речь", "position command leaked into mic transcript")
-for word in ["стоп", "открой приложение", "перейди на фильму", "выводи перевод видео", "скрой субтитры"] {
+for word in ["стоп", "открой приложение", "перейди на фильму", "выводи перевод видео", "скрой субтитры",
+             "микрофон", "включи микрофон", "выключи микрофон"] {
     expect(dictated.receive(word, complete: true, now: 4) == nil && dictated.text.lines.last?.text == word,
            "dictated text became a command")
 }

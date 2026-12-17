@@ -16,7 +16,8 @@ voice.onText = { preview = $0 }
 voice.onPhrase = { phrases.append($0) }
 voice.onStop = { phrases.append("стоп") }
 
-for name in ["center", "button", "scroll", "stop", "figma", "figma-slow", "figma-more", "film", "subtitles"] {
+for name in ["center", "button", "scroll", "stop", "figma", "figma-slow", "figma-more", "film", "subtitles",
+             "mic-toggle", "mic-on", "mic-off"] {
     let source = try AVAudioFile(forReading: samples.appendingPathComponent(name + ".aiff"))
     if stream == nil {
         rate = source.processingFormat.sampleRate
@@ -40,11 +41,14 @@ for name in ["center", "button", "scroll", "stop", "figma", "figma-slow", "figma
     let seconds = ProcessInfo.processInfo.systemUptime - started
     print("\(name), \(Double(source.length)/rate)s audio in \(seconds)s, \(phrases.last ?? "empty")")
 }
-guard phrases.count == 9, phrases[0].hasPrefix("покажи центр"), phrases[0].hasSuffix("окна"),
+guard phrases.count == 12, phrases[0].hasPrefix("покажи центр"), phrases[0].hasSuffix("окна"),
       phrases[1] == "покажи кнопку поиск", phrases[2] == "прокрути вниз",
       phrases[3] == "стоп", phrases[4] == "перейди на Figma", phrases[5] == phrases[4],
       phrases[6].hasPrefix("перейди на Figma "), phrases[6].hasSuffix("покажи слои"),
-      phrases[7] == "перейди к фильму", phrases[8] == "добавь субтитры к фильму"
+      phrases[7] == "перейди к фильму", phrases[8] == "добавь субтитры к фильму",
+      MicrophoneCommand.parse(phrases[9]) == .toggle,
+      MicrophoneCommand.parse(phrases[10]) == .enable,
+      MicrophoneCommand.parse(phrases[11]) == .disable
 else { fputs("Unexpected speech decoding \(phrases)\n", stderr); exit(1) }
 
 func checkCommand(_ input: String, _ expected: String) {

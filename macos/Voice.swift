@@ -170,7 +170,41 @@ final class MicrophoneDecoder {
     }
 }
 
-// Speech authorization and audio capture start only on a microphone gesture.
+// Only a complete command from the panel's text or voice input may change
+// the microphone. A pending permission prompt already counts as requested.
+enum MicrophoneCommand {
+    case toggle, enable, disable
+
+    static func parse(_ raw: String) -> Self? {
+        guard raw.utf8.count <= 120 else { return nil }
+        let words = raw.lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".!…")))
+            .split(whereSeparator: { $0.isWhitespace || $0 == "," }).joined(separator: " ")
+        switch words {
+        case "микрофон", "переключи микрофон", "microphone", "toggle microphone":
+            return .toggle
+        case "включи микрофон", "включить микрофон", "микрофон включи", "микрофон вкл",
+             "microphone on", "turn on the microphone", "turn on microphone", "unmute microphone":
+            return .enable
+        case "выключи микрофон", "выключить микрофон", "отключи микрофон", "отключить микрофон",
+             "микрофон выключи", "микрофон отключи", "микрофон выкл",
+             "microphone off", "turn off the microphone", "turn off microphone", "mute microphone":
+            return .disable
+        default: return nil
+        }
+    }
+
+    func enabled(requested: Bool) -> Bool {
+        switch self {
+        case .toggle: return !requested
+        case .enable: return true
+        case .disable: return false
+        }
+    }
+}
+
+// Speech authorization and audio capture start only on a microphone gesture
+// or an explicit local command.
 // The local helper receives text for previews and completed commands. Audio
 // buffers stay in the speech recognizer. Apple service requires separate opt-in.
 final class Voice {

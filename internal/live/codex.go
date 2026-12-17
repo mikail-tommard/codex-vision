@@ -138,7 +138,7 @@ func (l *link) startThread(ctx context.Context, cwd, prompt string, tools []obje
 	defer cancel()
 	var hello struct{}
 	if err := l.handshake(ctx, "initialize", object{
-		"clientInfo":   object{"name": "codex_vision", "title": "Codex Vision", "version": "1.6.5"},
+		"clientInfo":   object{"name": "codex_vision", "title": "Codex Vision", "version": "1.6.6"},
 		"capabilities": object{"experimentalApi": true},
 	}, &hello); err != nil {
 		return "", err
