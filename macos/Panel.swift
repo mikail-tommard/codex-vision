@@ -109,6 +109,8 @@ final class VisionPanel: FloatingPanel, NSTextFieldDelegate {
     let audioButton = panelButton("speaker.wave.2.fill", "Перестать слушать компьютер", 14)
     private let wave = Waveform()
     private let transcript = NSTextField(labelWithString: "")
+    private var spokenText = ""
+    let compactStatus = NSTextField(labelWithString: "")
     private let completion = NSImageView()
     private let activity = NSProgressIndicator()
     private static let inputSize = NSSize(width: 336, height: 46)
@@ -222,6 +224,9 @@ final class VisionPanel: FloatingPanel, NSTextFieldDelegate {
         transcript.textColor = Paint.ink
         transcript.lineBreakMode = .byTruncatingHead
         transcript.maximumNumberOfLines = 1
+        compactStatus.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        compactStatus.textColor = Paint.ink
+        compactStatus.maximumNumberOfLines = 1
         wave.frame = menuButton.frame
         wave.toolTip = "Выключить микрофон"
         wave.onMute = { [weak self] in
@@ -246,7 +251,7 @@ final class VisionPanel: FloatingPanel, NSTextFieldDelegate {
             guard let self = self, self.folded, self.isVisible else { return }
             self.revealInput()
         }
-        for v in [menuButton, field, transcript, liveButton, audioButton, speechButton, actionButton, wave, activity, completion, inputStrip] as [NSView] {
+        for v in [menuButton, field, transcript, compactStatus, liveButton, audioButton, speechButton, actionButton, wave, activity, completion, inputStrip] as [NSView] {
             glass.addSubview(v)
         }
         let options: NSTrackingArea.Options = [.activeAlways, .inVisibleRect, .mouseEnteredAndExited]
@@ -307,6 +312,7 @@ final class VisionPanel: FloatingPanel, NSTextFieldDelegate {
 
     private func layoutInput() {
         inputStrip.isHidden = !folded
+        compactStatus.isHidden = !folded || !busy || status.isEmpty || status == "✓"
         if folded {
             // The mic, audio and LIVE buttons stay available independently
             // of the hover target. Dictated text lives in its own overlay.
@@ -319,6 +325,12 @@ final class VisionPanel: FloatingPanel, NSTextFieldDelegate {
             if busy && !listening {
                 activity.setFrameOrigin(NSPoint(x: x, y: 8))
                 x += 20
+            }
+            if !compactStatus.isHidden {
+                compactStatus.stringValue = status
+                compactStatus.sizeToFit()
+                compactStatus.setFrameOrigin(NSPoint(x: x, y: ((height - compactStatus.frame.height) / 2).rounded()))
+                x += compactStatus.frame.width + 4
             }
             if status == "✓" {
                 completion.setFrameOrigin(NSPoint(x: x, y: 8))
@@ -405,7 +417,13 @@ final class VisionPanel: FloatingPanel, NSTextFieldDelegate {
     }
 
     func setTranscript(_ text: String) {
-        transcript.stringValue = dictating ? "Диктовка" : (text.isEmpty ? "Слушаю…" : text)
+        spokenText = text
+        updateTranscript()
+    }
+
+    private func updateTranscript() {
+        let listeningStatus = busy && !status.isEmpty ? status : "Слушаю…"
+        transcript.stringValue = dictating ? "Диктовка" : (spokenText.isEmpty ? listeningStatus : spokenText)
     }
     func setLevel(_ level: CGFloat) { wave.add(level) }
 
@@ -415,6 +433,7 @@ final class VisionPanel: FloatingPanel, NSTextFieldDelegate {
             return
         }
         layoutInput()
+        if listening { updateTranscript() }
         let streaming = live != .off
         liveButton.isHidden = !streaming
         if streaming {

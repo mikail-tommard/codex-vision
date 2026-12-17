@@ -479,7 +479,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     }
 
     private func handle(_ e: Event) {
-        if cancelling && !["done","stopped","fatal","error","warning"].contains(e.type) { return }
+        if cancelling && !["done","stopped","fatal","error","warning","unresponsive"].contains(e.type) { return }
         switch e.type {
         case "live_ready":
             guard panel.live == .starting, panel.isVisible else { endLive(silent: true); return }
@@ -503,8 +503,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             connected = false
             offline = e.text
             models.removeAll()
+        case "refreshing":
+            connected = false
+            if panel.busy && !holding { panel.status = "Подключаюсь…" }
         case "ready":
             connected = true
+            if panel.busy && !holding { panel.status = "" }
             session.readUsage()
             offline = nil
             models = e.models ?? [:]
@@ -515,6 +519,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             shortcuts.approving = e.confirm ?? true
         case "working", "steering":
             if !holding { panel.status = "" }
+        case "waiting":
+            guard panel.busy, !holding, let seconds = e.count else { return }
+            panel.status = seconds > 0 ? "Жду Codex · \(seconds) с" : ""
         case "frame":
             let progress = panel.live == .running ? "Кадр · \(e.count ?? 0)" :
                 (feed ? "Автокадры · \(e.count ?? 0) из 12" : "Снимок · \(e.count ?? 0)")
@@ -541,7 +548,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             let queued = !cancelling && !holding ? deferredCaptions : nil
             finishTask()
             let completed = e.local_ms != nil || answer == "✓"
-            if !wasCancelling && !completed { showAnswer() }
+            if !wasCancelling && !completed {
+                if answer.isEmpty && customMessage == nil && queued == nil {
+                    warning("Codex завершил задачу без ответа. Проверьте результат перед новой командой.")
+                } else { showAnswer() }
+            }
             if let request = queued, panel.isVisible, !voice.dictating {
                 let decision = captionState.decision(request, notes: notes.recording || notes.saving)
                 if decision == .consent || decision == .switching { setCaptions(request) }
@@ -575,14 +586,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             if listing != nil { listing = nil; questionAfterPick = nil; panel.status = "" }
             customMessage = e.text
             warning(e.text ?? "Проверьте команду.")
-        case "fatal", "error":
+        case "fatal", "error", "unresponsive":
             if e.type == "fatal" {
                 stopPlayback()
                 endLive(silent: true)
                 connected = false; listing = nil; questionAfterPick = nil; setScope("")
             }
             finishTask()
-            voice.stop()
+            if e.type != "unresponsive" { voice.stop() }
             overlay.clear()
             warning(e.text ?? "Не удалось выполнить задачу.")
         default: break

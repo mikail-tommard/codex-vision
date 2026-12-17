@@ -83,7 +83,7 @@ def check(model=False, model_id="", desktop=False, staged=False, live=False):
                 return
             if live and kind == "live_stopped":
                 return
-            if kind in {"fatal", "error", "closed", "stopped", "offline"}:
+            if kind in {"fatal", "error", "closed", "stopped", "offline", "unresponsive"}:
                 raise RuntimeError(event.get("text", kind))
     finally:
         process.stdin.close()

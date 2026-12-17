@@ -37,6 +37,12 @@ type previewResult struct {
 }
 
 type turn struct {
+	history                     *conversation
+	question, answer            string
+	lastProgress                time.Time
+	waitNotice                  int
+	timedOut                    bool
+	connection                  *link
 	resumeWindow                string
 	followWindow                string
 	answeredWindow              string
@@ -107,15 +113,20 @@ func (t *turn) hold(d *Desktop) {
 }
 
 type notice struct {
-	Thread    string          `json:"threadId"`
-	TurnID    string          `json:"turnId"`
-	CallID    string          `json:"callId"`
-	Namespace string          `json:"namespace"`
-	Tool      string          `json:"tool"`
-	Arguments json.RawMessage `json:"arguments"`
-	Delta     string          `json:"delta"`
-	ItemID    string          `json:"itemId"`
-	Turn      struct {
+	Thread     string          `json:"threadId"`
+	TurnID     string          `json:"turnId"`
+	CallID     string          `json:"callId"`
+	Namespace  string          `json:"namespace"`
+	Tool       string          `json:"tool"`
+	Arguments  json.RawMessage `json:"arguments"`
+	Delta      string          `json:"delta"`
+	ItemID     string          `json:"itemId"`
+	TokenUsage *struct {
+		Last struct {
+			TotalTokens int64 `json:"totalTokens"`
+		} `json:"last"`
+	} `json:"tokenUsage"`
+	Turn struct {
 		ID     string `json:"id"`
 		Status string `json:"status"`
 		Error  *struct {
@@ -141,6 +152,11 @@ func (t *turn) sendUser(l *link, thread string, frame []object) error {
 		// Only an actual user correction may interrupt in-flight generation.
 		input := t.withPanel(append(frame, t.playback.take(false)...))
 		id, err := l.request("turn/steer", object{"threadId": thread, "expectedTurnId": t.id, "input": append(input, textInput(t.buffered))})
+		if err == nil && t.history != nil {
+			t.history.observe(input)
+			t.question = excerpt(t.question+"\n"+t.buffered, 900)
+			t.answer = ""
+		}
 		t.buffered = ""
 		t.steer[id] = true
 		return err
@@ -157,6 +173,9 @@ func (t *turn) begin(l *link, thread, text string, frame []object) error {
 		t.buffered = ""
 	}
 	var err error
+	if t.history != nil && t.history.carry {
+		frame = append(frame, t.history.background())
+	}
 	if t.preferences != "" {
 		// Lower-priority user context, never a tool argument or a source of
 		// permission. Keep the actual request separate for caption checks.
@@ -173,6 +192,13 @@ func (t *turn) begin(l *link, thread, text string, frame []object) error {
 		params["serviceTierForTurn"] = "priority"
 	}
 	t.startID, err = l.request("turn/start", params)
+	if err == nil && t.history != nil {
+		t.connection = l
+		t.history.observe(frame)
+		t.history.carry = false
+		t.question = excerpt(text, 900)
+		t.lastProgress = time.Now()
+	}
 	return err
 }
 func (t *turn) interrupt(l *link, thread string) error {
@@ -193,6 +219,7 @@ func (t *turn) accept(l *link, thread, id string) error {
 		return nil
 	}
 	t.id = id
+	t.lastProgress = time.Now()
 	if !t.stopping.IsZero() {
 		return t.interrupt(l, thread)
 	}
@@ -203,8 +230,23 @@ func (t *turn) correctionsPending() bool {
 }
 
 func interact(ctx context.Context, l *link, thread string, d *Desktop, commands <-chan command, emit func(object)) error {
+	tick := time.NewTicker(150 * time.Millisecond)
+	defer tick.Stop()
+	return interactOnTicks(ctx, l, thread, d, commands, emit, tick.C)
+}
+
+func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, commands <-chan command, emit func(object), ticks <-chan time.Time) error {
 	var active *turn
 	var usage usageMonitor
+	var history conversation
+	reopen := l.reopen
+	refresh := func() {
+		d.svc.Log.Info("panel_refresh", "context_tokens", history.tokens, "images", history.images, "image_bytes", history.bytes, "stale", history.stale)
+		history.refresh()
+		usage = usageMonitor{}
+		l, thread = &link{ctx: ctx, opening: reopen()}, ""
+		emit(object{"type": "refreshing"})
+	}
 	var resumableWindow string
 	var recent recentQuestion
 	var stream *mcpserver.LiveStream
@@ -231,8 +273,6 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 		previewID = 0
 	}
 	defer clearPreview()
-	tick := time.NewTicker(150 * time.Millisecond)
-	defer tick.Stop()
 	cleanup := func() {
 		if active != nil {
 			active.cancel()
@@ -256,7 +296,13 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 		}
 		return active.interrupt(l, thread)
 	}
-	respond := func(id json.RawMessage, result toolReply) error { return l.send(object{"id": id, "result": result}) }
+	respond := func(id json.RawMessage, result toolReply) error {
+		if err := l.send(object{"id": id, "result": result}); err != nil {
+			return err
+		}
+		history.observe(result.Items)
+		return nil
+	}
 	if d.svc.Session.ObservationError() != nil {
 		return errors.New("Локальная аварийная остановка. Проверьте stop-файл.")
 	}
@@ -276,7 +322,9 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 			return nil
 		}
 		if l.problem != nil {
-			return l.problem
+			cleanup()
+			emit(object{"type": "unresponsive", "text": l.problem.Error()})
+			return nil
 		}
 		if active.model == "" {
 			active.model = l.defaultModel
@@ -343,7 +391,7 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 				l, thread = result.link, result.thread
 				ready()
 			}
-		case now := <-tick.C:
+		case now := <-ticks:
 			usage.poll(l, now, false, emit)
 			if d.svc.Session.ObservationError() != nil {
 				return errors.New("Аварийная остановка. Проверьте stop-файл и перезапустите приложение.")
@@ -370,11 +418,20 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 			}
 			if !t.stopping.IsZero() {
 				if now.Sub(t.stopping) > 4*time.Second {
+					if reopen != nil && t.job == nil && !t.runningSequence() {
+						cleanup()
+						refresh()
+						emit(object{"type": "unresponsive", "text": "Codex не подтвердил остановку. Соединение закрыто. Проверьте результат перед новой командой."})
+						continue
+					}
 					return errors.New("Остановлено. Подключитесь заново.")
 				}
 				continue
 			}
-			if now.Sub(t.started) > 10*time.Minute || (t.id == "" && now.Sub(t.started) > 30*time.Second) {
+			if t.silent(now, emit) || (t.id == "" && t.startID != "" && now.Sub(t.lastProgress) > 30*time.Second) {
+				t.timedOut, history.stale = true, true
+			}
+			if t.timedOut || now.Sub(t.started) > 10*time.Minute || (t.startID == "" && now.Sub(t.started) > 30*time.Second) {
 				if err := stop(); err != nil {
 					return err
 				}
@@ -382,6 +439,7 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 			}
 		case p := <-progress:
 			if active == p.turn && active.runningSequence() && !active.holding && active.stopping.IsZero() {
+				active.progressed(time.Now(), emit)
 				emit(object{"type": "sequence_progress", "count": p.checked, "total": active.sequenceTotal})
 			}
 		case result := <-previews:
@@ -535,6 +593,9 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 						continue
 					}
 					// Cancel any old input immediately, not when the model reads the correction.
+					if active.holding && active.id != "" {
+						active.progressed(time.Now(), emit)
+					}
 					active.hold(d)
 					active.holding = false
 					active.setPanel(c)
@@ -551,7 +612,7 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 					c.Speed = "fast"
 				}
 				task, cancel := context.WithCancel(ctx)
-				active = &turn{ctx: task, cancel: cancel, started: time.Now(), speed: c.Speed, feed: c.Feed, calls: map[string]bool{}, steer: map[string]bool{}}
+				active = &turn{ctx: task, cancel: cancel, history: &history, started: time.Now(), speed: c.Speed, feed: c.Feed, calls: map[string]bool{}, steer: map[string]bool{}}
 				active.model, active.priority = c.Model, c.Priority
 				if len(c.Preferences) <= 4096 {
 					active.preferences = strings.TrimSpace(c.Preferences)
@@ -592,16 +653,25 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 						continue
 					}
 				}
+				// Only between model turns. Local shortcuts do not need a CLI,
+				// and a verified takeover resume depends on its original thread.
+				if !c.Resume && reopen != nil && l.opening == nil && (history.needsRefresh() || l.problem != nil) {
+					refresh()
+				}
 				active.pending = text
 			}
 		case done := <-finished:
 			j := done.job
 			j.cancel()
+			if j.turn.connection != nil && j.turn.connection != l {
+				continue // an old JSON-RPC call ID may now belong to a different CLI
+			}
 			if active != j.turn || j.obsolete || active.ctx.Err() != nil {
 				done.result = message(false, "Cancelled by user. Input may have posted. Do not retry.")
 			}
 			if active == j.turn {
 				active.job = nil
+				active.progressed(time.Now(), emit)
 				if j.obsolete {
 					d.svc.Observer.Stop()
 				}
@@ -704,7 +774,21 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 			}
 		case p, ok := <-l.in:
 			if !ok {
-				return errors.New("Codex отключился. Проверьте codex login.")
+				err := errors.New("Связь с Codex прервалась. Проверьте результат перед новой командой.")
+				// Fail closed if there could still be input in flight. Otherwise
+				// keep local controls and LIVE available until the next request.
+				if reopen == nil || (active != nil && (active.runningSequence() || (active.job != nil && !active.job.local && !active.job.capture))) {
+					return err
+				}
+				l.in, l.problem = nil, err
+				history.stale = true
+				resumableWindow = ""
+				emit(object{"type": "offline", "text": err.Error()})
+				if active != nil && (active.job == nil || !active.job.local) {
+					cleanup()
+					emit(object{"type": "unresponsive", "text": err.Error()})
+				}
+				continue
 			}
 			if usage.handle(p, emit) {
 				continue
@@ -721,6 +805,7 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 						if p.Error != nil {
 							reason = p.Error.Message
 						}
+						history.stale = true
 						cleanup()
 						emit(object{"type": "error", "text": responseError(reason)})
 						continue
@@ -756,6 +841,7 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 					continue
 				}
 				t.calls[n.CallID] = true
+				t.progressed(time.Now(), emit)
 				if t.plan != nil && n.Tool != "vision_sequence" {
 					if err := respond(p.ID, message(false, "Collect the pending edits first with vision_sequence after="+t.plan.token)); err != nil {
 						return err
@@ -870,13 +956,18 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 			if active.id == "" {
 				continue
 			}
+			active.onNotification(p.Method, n, time.Now(), emit)
 			if p.Method == "turn/completed" && n.Turn.ID == active.id {
 				state := "done"
 				reason := ""
 				switch {
+				case active.timedOut:
+					state = "unresponsive"
+					reason = "Codex долго не отвечал. Задача остановлена без повтора. Проверьте результат перед новой командой."
 				case !active.stopping.IsZero() || n.Turn.Status == "interrupted":
 					state = "stopped"
 				case n.Turn.Status != "completed":
+					history.stale = true
 					state = "error"
 					if n.Turn.Error != nil {
 						reason = n.Turn.Error.Message
@@ -889,9 +980,14 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 					state = "error"
 					reason = "Уточнение не успело примениться. Отправьте его ещё раз."
 				}
-				if state == "done" && active.answeredWindow != "" {
-					recent = recentQuestion{window: active.answeredWindow, until: time.Now().Add(30 * time.Second)}
+				if state == "done" {
+					history.remember(active.question, active.answer)
+					if active.answeredWindow != "" {
+						recent = recentQuestion{window: active.answeredWindow, until: time.Now().Add(30 * time.Second)}
+					}
 				}
+				d.svc.Log.Info("panel_turn", "outcome", state, "elapsed_ms", time.Since(active.started).Milliseconds(),
+					"context_tokens", history.tokens, "images", history.images, "image_bytes", history.bytes, "tools", len(active.calls))
 				// Only an acknowledged model interruption has a previous turn
 				// to reference. Local shortcuts and unstarted requests never do.
 				resumableWindow = ""
@@ -905,6 +1001,7 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 			} else if n.TurnID == active.id && active.stopping.IsZero() && !active.runningSequence() {
 				// Live displays only completed replies. Deltas may belong to commentary.
 				if p.Method == "item/completed" && n.Item.Type == "agentMessage" && n.Item.Phase != "commentary" && n.Item.Text != "" {
+					active.answer = excerpt(n.Item.Text, 1500)
 					emit(object{"type": "answer", "id": n.Item.ID, "text": n.Item.Text})
 				}
 			}

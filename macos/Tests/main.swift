@@ -657,6 +657,15 @@ func testHoverInput() {
     p.busy = true
     render(p.contentView!, "input-strip-busy")
     let buttons = [handle, p.speechButton, p.actionButton, p.audioButton, p.liveButton]
+    let beforeWait = p.frame
+    p.status = "Жду Codex · 48 с"
+    expect(!p.compactStatus.isHidden && p.compactStatus.stringValue == p.status &&
+           p.contentView!.bounds.contains(p.compactStatus.frame) && p.frame.width <= full.width,
+           "missing wait status in compact LIVE mode")
+    expect(!buttons.contains { $0.frame.intersects(p.compactStatus.frame) }, "wait status covers controls")
+    render(p.contentView!, "input-strip-waiting")
+    p.status = ""
+    expect(p.compactStatus.isHidden && p.frame == beforeWait, "wait status did not clear on progress")
     for (i,b) in buttons.enumerated() {
         expect(!b.isHidden && p.contentView!.bounds.contains(b.frame), "missing compact control")
         for other in buttons.dropFirst(i+1) {
