@@ -284,8 +284,8 @@ func TestLiveOnlyDeliversFinalReply(t *testing.T) {
 	}
 }
 
-func TestThreadIsolation(t *testing.T) {
-	d, _ := testDesktop(t, true)
+func testThreadParams(t *testing.T, d *Desktop) object {
+	t.Helper()
 	in, out := make(chan packet, 8), make(chan object, 8)
 	l := &link{ctx: t.Context(), in: in, out: out}
 	in <- packet{ID: raw(1), Result: raw(object{})}
@@ -298,9 +298,75 @@ func TestThreadIsolation(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		next(t, out)
 	}
-	params := next(t, out)["params"].(object)
+	return next(t, out)["params"].(object)
+}
+
+func TestThreadIsolation(t *testing.T) {
+	d, _ := testDesktop(t, true)
+	params := testThreadParams(t, d)
 	if !params["ephemeral"].(bool) || len(params["environments"].([]any)) != 0 || params["config"].(object)["mcp_servers.existing.enabled"] != false || strings.Contains(string(raw(params)), "never-forward") {
 		t.Fatal("unexpected thread permissions")
+	}
+}
+
+func TestCLIQuestionInstructions(t *testing.T) {
+	d, _, _ := setupEditor(t)
+	params := testThreadParams(t, d)
+	prompt := params["developerInstructions"].(string)
+	if !strings.Contains(prompt, cliQuestionInstructions) || strings.Contains(prompt, "file tools or another agent") {
+		t.Fatal("an explicit question to the open CLI is still blocked")
+	}
+	if params["sandbox"] != "read-only" || params["approvalPolicy"] != "never" ||
+		params["config"].(object)["mcp_servers.existing.enabled"] != false {
+		t.Fatal("asking through the UI must not expand the CLI sandbox")
+	}
+	for _, tool := range params["dynamicTools"].([]object) {
+		switch tool["name"] {
+		case "shell", "exec_command", "spawn_agent", "codex", "codex_exec":
+			t.Fatal("unexpected execution tool", tool["name"])
+		}
+	}
+	for _, assist := range []bool{false, true} {
+		limited, _ := testDesktop(t, assist) // guide or mouse-only
+		if strings.Contains(testThreadParams(t, limited)["developerInstructions"].(string), cliQuestionInstructions) {
+			t.Fatal("offered to type without keyboard access")
+		}
+	}
+}
+
+// Exercise the two foreground actions in a synthetic editor. No shell, real
+// CLI conversation or model is involved. No reply arrives after ENTER.
+func TestCLIQuestionUsesFreshDraftView(t *testing.T) {
+	for _, switched := range []bool{false, true} {
+		d, editor, view := setupEditor(t)
+		question := "Как связаны модули проекта?"
+		draft := d.panelTool(t.Context(), "desktop_act", raw(object{
+			"view_id": view, "steps": []object{{"action": "type", "text": question}}, "wait_ms": 2000,
+		}), "rapid", "", nil, nil, true)
+		if !draft.hasImage() || len(editor.Actions) != 1 || editor.Actions[0].Text != question {
+			t.Fatal("missing draft or unexpected input")
+		}
+		id := editorView(t, draft)
+		if id == view {
+			t.Fatal("stale draft view")
+		}
+		editor.switched.Store(switched)
+		enter := raw(object{"view_id": id, "steps": []object{{"action": "press", "key": "ENTER"}},
+			"wait_for": "response", "wait_ms": 450, "image_on_timeout": true})
+		sent := d.panelTool(t.Context(), "desktop_act", enter, "rapid", "", nil, nil, true)
+		if switched {
+			if sent.Success || len(editor.Actions) != 1 {
+				t.Fatal("sent the question to another window")
+			}
+			continue
+		}
+		if !sent.Success || len(editor.Actions) != 2 || editor.Actions[1].Tool != "keyboard_press" ||
+			len(editor.Actions[1].Keys) != 1 || editor.Actions[1].Keys[0] != "ENTER" {
+			t.Fatal("expected a single submission")
+		}
+		if d.panelTool(t.Context(), "desktop_act", enter, "rapid", "", nil, nil, true).Success || len(editor.Actions) != 2 {
+			t.Fatal("question submitted again from the consumed view")
+		}
 	}
 }
 
