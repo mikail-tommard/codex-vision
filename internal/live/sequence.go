@@ -49,7 +49,7 @@ func sequenceTool() object {
 		"repeat": object{"type": "integer", "minimum": 1, "maximum": 12},
 	}}
 	return object{"type": "function", "name": "vision_sequence",
-		"description": "Run predictable edits in one confirmed foreground window. Supply view_id and batches. Repeat e.g. CMD+D on a selected design. Each batch needs a fresh stable visual change before the next. Up to 12 batches and 48 actions total. Use typing, editing keys, or exact observed target label clicks. Never submit, delete, switch apps or guess positions. For a long sequence only, plan_next=true returns a pending token immediately. While it runs, plan independent edits and call vision_sequence with after=token and optional further batches to collect the result. Never report success before collecting.",
+		"description": "Run predictable edits in one confirmed foreground window. Supply view_id and batches. Repeat e.g. CMD+D on a selected design. Each batch needs a fresh stable visual change before the next. Up to 12 batches and 48 actions across all calls in the chain. Use typing, editing keys, or exact observed target label clicks. Never submit, delete, switch apps or guess positions. For long work, plan_next=true returns a pending token. While running, append independent batches using after=latest_token and optionally plan_next=true again. Each token is single use. Collect with after=latest_token and no plan_next before reporting success.",
 		"inputSchema": object{"type": "object", "additionalProperties": false, "properties": object{
 			"view_id": str, "after": str, "batches": object{"type": "array", "items": batch, "maxItems": 12}, "plan_next": object{"type": "boolean"},
 		}}}
@@ -123,7 +123,7 @@ func (d *Desktop) compileSequence(raw json.RawMessage, previous *pendingSequence
 			return plan, false, fmt.Errorf("Provide a fresh foreground view_id and batches")
 		}
 	} else {
-		if req.After != previous.token || req.View != "" || req.PlanNext {
+		if req.After != previous.token || req.View != "" || (req.PlanNext && len(req.Batches) == 0) {
 			return plan, false, fmt.Errorf("Collect the pending sequence with its exact after token")
 		}
 		prior, plan.actions, plan.textSize = previous.batches, previous.actions, previous.textSize
@@ -237,11 +237,21 @@ func (d *Desktop) runSequence(ctx context.Context, plan sequencePlan, previous *
 }
 
 func (t *turn) startSequence(d *Desktop, plan sequencePlan, token string) {
+	previous := t.plan
 	ctx, cancel := context.WithTimeout(t.ctx, 60*time.Second)
 	p := &pendingSequence{token: token, batches: len(plan.batches), actions: plan.actions, textSize: plan.textSize, cancel: cancel, done: make(chan sequenceState, 1)}
+	if previous != nil {
+		p.batches += previous.batches
+		// Holding or stopping the newest token also interrupts any input
+		// still in flight at the head of the chain.
+		p.cancel = func() {
+			cancel()
+			previous.cancel()
+		}
+	}
 	t.plan = p
 	go func() {
 		defer cancel()
-		p.done <- d.runSequence(ctx, plan, nil, t.scope, t.speed)
+		p.done <- d.runSequence(ctx, plan, previous, t.scope, t.speed)
 	}()
 }

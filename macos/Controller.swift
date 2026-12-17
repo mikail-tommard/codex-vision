@@ -206,6 +206,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             settings.set(true, forKey: "introducedWindows")
         }
         session.start(guide: true)
+        voice.prepare()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -293,7 +294,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         draftIntent = CommandIntent(phrase, listening: panel.playback == .listening)
         guard (scope.isEmpty || scope == "desktop"), !panel.busy else { return }
         let id = previewID
-        previewTimer = Timer.scheduledTimer(withTimeInterval: 0.10, repeats: false) { [weak self] _ in
+        previewTimer = Timer.scheduledTimer(withTimeInterval: voice.rapid ? 0.04 : 0.10, repeats: false) { [weak self] _ in
             guard let self = self, self.previewID == id, self.voice.listening,
                   self.quick, !self.panel.busy else { return }
             self.session.preview(phrase, id: id)
@@ -1376,10 +1377,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             speed = id
             voice.rapid = speed == "rapid"
             settings.set(id, forKey: "speed")
+            voice.prepare()
         case "ru-RU","en-US":
             voice.stop()
             voice.language = id
             settings.set(id, forKey: "language")
+            voice.prepare()
         case "apple":
             voice.stop()
             if !voice.allowAppleService && !approve("Разрешить обработку речи у Apple?", "macOS сможет отправлять звук в службу распознавания речи Apple. В Codex передаётся текст команды.", action: "Разрешить") { return }

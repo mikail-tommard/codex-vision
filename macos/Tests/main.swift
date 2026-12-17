@@ -234,6 +234,19 @@ expect(analysis.finalized("Это правда?", listening: true).media == nil,
 expect(CommandPause.shortQuery("Покажи центр окна.") && !CommandPause.shortQuery("покажи центр окна и нажми") &&
        !CommandPause.shortQuery("нажми таб") && !CommandPause.shortQuery("открой Figma"), "short pause scope")
 expect(speech.ready(1.30, shortQuery: true) && !speech.ready(1.3), "early completion of a stable query")
+expect(CommandPause.shortQuery("Что сейчас на экране?") && CommandPause.shortQuery("Опиши это окно") &&
+       !CommandPause.shortQuery("А теперь") && !CommandPause.shortQuery("что сейчас на экране и нажми") &&
+       !CommandPause.shortQuery("не показывай центр окна"), "only whole questions use early completion")
+expect(speech.ready(1.23, shortQuery: true) && !speech.ready(1.21, shortQuery: true) &&
+       !Endpoint(changed: 1.20, heard: 1, fast: true).ready(1.23, shortQuery: true), "wait for silence and a stable reading")
+var activity = CommandActivity()
+expect(activity.audible(0.06, seconds: 0.04), "quiet first syllable")
+for _ in 0..<12 { _ = activity.audible(0.14, seconds: 0.04) }
+expect(!activity.audible(0.14, seconds: 0.04), "stationary noise should permit the end of a phrase")
+expect(activity.audible(0.4, seconds: 0.04), "speech over noise")
+activity.finish()
+expect(!activity.audible(0.0, seconds: 0.04) && activity.audible(0.04, seconds: 0.04),
+       "the next quiet phrase must not inherit the previous peak or stale noise")
 expect(!Endpoint(changed: 1, heard: 1, fast: false).ready(1.5, shortQuery: true), "unchanged regular endpoint")
 expect(!speech.ready(1.2) && speech.ready(1.4), "short pause on rapid setting")
 speech.sample(0.6, now: 1.32)

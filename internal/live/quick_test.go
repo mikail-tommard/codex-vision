@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"example.com/codex-vision/internal/platform"
 )
@@ -45,6 +46,95 @@ func TestLocalGrammar(t *testing.T) {
 		}
 	}
 }
+func TestNavigationGrammar(t *testing.T) {
+	for _, row := range []struct {
+		text string
+		want shortcut
+	}{
+		{"прокрути вниз два раза", shortcut{kind: "down", repeat: 2}},
+		{"Прокрути три раза вверх.", shortcut{kind: "up", repeat: 3}},
+		{"нажми таб дважды", shortcut{kind: "TAB", repeat: 2}},
+		{"нажми Tab 4 раза", shortcut{kind: "TAB", repeat: 4}},
+		{"нажми клавишу табуляции три раза", shortcut{kind: "TAB", repeat: 3}},
+		{"прокрути страницу вниз два раза", shortcut{kind: "down", repeat: 2}},
+		{"пролистать вниз два раза", shortcut{kind: "down", repeat: 2}},
+		{"на страницу вниз пять раз", shortcut{kind: "PAGEDOWN", repeat: 5}},
+		{"press tab twice", shortcut{kind: "TAB", repeat: 2}},
+	} {
+		if got := parseShortcut(row.text, true, true); got != row.want {
+			t.Errorf("%s => %#v", row.text, got)
+		}
+		if parseShortcut(row.text, false, true).kind != "" || speechHint(row.text).kind != "" {
+			t.Errorf("navigation in guide or preview: %s", row.text)
+		}
+	}
+	for _, text := range []string{"не нажми таб два раза", "прокрути вниз два раза и нажми", "нажми таб три раза?",
+		"прокрути вниз шесть раз", "прокрути три раза вниз два раза", "нажми enter дважды", "напечатай нажми таб дважды",
+		"про груди вниз два раза", "нажми так два раза", "нажми кнопку Пауза два раза", "обведи кнопку дубль два раза"} {
+		if q := parseShortcut(text, true, true); q.repeat != 0 {
+			t.Errorf("unexpected repeated input: %s", text)
+		}
+	}
+}
+
+func TestLocalNavigation(t *testing.T) {
+	base, _ := testDesktop(t, true)
+	for _, mode := range []string{"scroll", "tab", "focus", "cancel", "limit", "missing"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := base.svc.Config
+			cfg.Images = false
+			cfg.Allow = []string{"mouse_scroll", "keyboard_press"}
+			if mode == "limit" {
+				cfg.MaxPerTask = 1
+			}
+			if mode == "missing" {
+				cfg.Allow = []string{"mouse_move"}
+			}
+			e := &cardEditor{posted: make(chan time.Time, 6)}
+			d, err := Connect(t.Context(), cfg, e, base.svc.Log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.Close()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			text := "прокрути вниз три раза"
+			if mode == "tab" {
+				text = "нажми таб три раза"
+			}
+			result := make(chan toolReply, 1)
+			go func() { result <- d.quick(ctx, parseShortcut(text, true, false), "rapid") }()
+			if mode == "focus" || mode == "cancel" {
+				next(t, e.posted)
+				if mode == "focus" {
+					e.switched.Store(true)
+				} else {
+					cancel()
+				}
+			}
+			r := next(t, result)
+			want := 1
+			if mode == "scroll" || mode == "tab" {
+				want = 3
+			} else if mode == "missing" {
+				want = 0
+			}
+			if r.Success != (want == 3) || len(e.Actions) != want || d.svc.Observer.Status().ID != "" {
+				t.Fatalf("got %d actions, success=%v", len(e.Actions), r.Success)
+			}
+			for _, action := range e.Actions {
+				if mode == "tab" && (action.Tool != "keyboard_press" || len(action.Keys) != 1 || action.Keys[0] != "TAB") ||
+					mode != "tab" && (action.Tool != "mouse_scroll" || action.Delta != -360) {
+					t.Fatal("wrong navigation event", action.Tool)
+				}
+			}
+			if d.svc.LiveNavigation(ctx, "click", "rapid", 2) == nil || d.svc.LiveNavigation(ctx, "up", "rapid", 6) == nil {
+				t.Fatal("unbounded input")
+			}
+		})
+	}
+}
+
 func TestLocalAndPrefetch(t *testing.T) {
 	d, s := testDesktop(t, false)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -203,7 +293,7 @@ func TestLocalTextSearchScope(t *testing.T) {
 		if enabled && (!result.Success || len(result.Marks) != 1 || result.Marks[0].X != 45 || f.calls != 1) {
 			t.Fatal("scoped local highlight failed")
 		}
-		if desk.quick(t.Context(), shortcut{"text", "outside"}, "rapid").Success {
+		if desk.quick(t.Context(), shortcut{kind: "text", label: "outside"}, "rapid").Success {
 			t.Fatal("target outside window")
 		}
 		if len(s.Actions) != 0 || desk.svc.Observer.Status().ID != "" {

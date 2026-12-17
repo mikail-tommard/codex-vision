@@ -9,6 +9,8 @@ modules="${SWIFT_MODULE_CACHE_PATH:-$work/modules}"
 mkdir -p "$samples" "$modules"
 say -v Milena -o "$samples/center.aiff" 'Покажи центр окна'
 say -v Milena -o "$samples/screen-query.aiff" 'Что на экране?'
+say -v Milena -r 175 -o "$samples/page-twice.aiff" 'Прокрути страницу вниз два раза'
+say -v Milena -r 175 -o "$samples/tab-three.aiff" 'Нажми клавишу табуляции три раза'
 say -v Milena -o "$samples/button.aiff" 'Покажи кнопку поиск'
 say -v Milena -o "$samples/scroll.aiff" 'Прокрути вниз'
 say -v Milena -o "$samples/stop.aiff" 'Стоп'

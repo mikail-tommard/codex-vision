@@ -20,6 +20,7 @@ func (s VisualSample) ChangedFrom(other VisualSample) bool {
 func signature(src image.Image, masks ...image.Rectangle) fingerprint {
 	b := src.Bounds()
 	w, h := min(b.Dx(), 320), min(b.Dy(), 180)
+	native, _ := src.(*image.RGBA)
 	out := fingerprint{width: w, height: h, rgb: make([]byte, w*h*3)}
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
@@ -35,8 +36,15 @@ func signature(src image.Image, masks ...image.Rectangle) fingerprint {
 				continue
 			}
 			out.active++
-			r, g, blue, _ := src.At(point.X, point.Y).RGBA()
 			i := (y*w + x) * 3
+			// Quartz captures are RGBA. Avoid boxing a color for every
+			// grid cell on every sample, including unchanged frames.
+			if native != nil {
+				c := native.RGBAAt(point.X, point.Y)
+				out.rgb[i], out.rgb[i+1], out.rgb[i+2] = c.R, c.G, c.B
+				continue
+			}
+			r, g, blue, _ := src.At(point.X, point.Y).RGBA()
 			out.rgb[i], out.rgb[i+1], out.rgb[i+2] = byte(r>>8), byte(g>>8), byte(blue>>8)
 		}
 	}

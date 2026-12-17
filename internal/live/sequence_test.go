@@ -151,6 +151,15 @@ func TestLocalSequenceValidation(t *testing.T) {
 	if _, _, err := d.compileSequence(raw(object{"after": "current", "batches": duplicateCards(2)}), prev); err == nil {
 		t.Fatal("permitted budget reset")
 	}
+	for _, args := range []object{
+		{"after": "current", "plan_next": true},
+		{"after": "current", "plan_next": true, "batches": duplicateCards(2)},
+		{"after": "current", "plan_next": true, "batches": duplicateCards(1), "view_id": view},
+	} {
+		if _, _, err := d.compileSequence(raw(args), prev); err == nil {
+			t.Fatal("accepted invalid continuation", args)
+		}
+	}
 	for _, s := range []struct{ view, scope string }{{"old", ""}, {view, "foreign"}} {
 		if d.runSequence(t.Context(), editorPlan(t, d, s.view, 1), nil, s.scope, "rapid").result.Success {
 			t.Fatal("stale or foreign view accepted")
@@ -174,6 +183,8 @@ func TestLocalSequenceStops(t *testing.T) {
 			defer cancel()
 			current := &turn{ctx: ctx, speed: "rapid"}
 			current.startSequence(d, editorPlan(t, d, view, 3), "test")
+			current.startSequence(d, editorPlan(t, d, view, 1), "next")
+			current.startSequence(d, editorPlan(t, d, view, 1), "last")
 			p := current.plan
 			next(t, e.posted)
 			switch which {
@@ -218,8 +229,21 @@ func TestSequencePlanning(t *testing.T) {
 	if call(11, "desktop_observe", object{}).Success || call(12, "vision_sequence", object{"after": "wrong"}).Success {
 		t.Fatal("pending result bypassed")
 	}
-	r = call(13, "vision_sequence", object{"after": "plan-1", "batches": duplicateCards(2)})
-	if !r.Success || e.count.Load() != 5 || !r.hasImage() {
+	r = call(13, "vision_sequence", object{"after": "plan-1", "plan_next": true, "batches": duplicateCards(1)})
+	if !r.Success || !strings.Contains(r.Items[0]["text"].(string), "after=plan-2") || e.count.Load() >= 3 {
+		t.Fatal("second plan blocked on first part")
+	}
+	if call(16, "vision_sequence", object{"after": "plan-1"}).Success ||
+		call(17, "vision_sequence", object{"after": "plan-2", "plan_next": true, "batches": duplicateCards(9)}).Success {
+		t.Fatal("token reused or batch budget reset")
+	}
+	r = call(18, "vision_sequence", object{"after": "plan-2", "plan_next": true, "batches": duplicateCards(1)})
+	if !r.Success || !strings.Contains(r.Items[0]["text"].(string), "after=plan-3") {
+		t.Fatal("third plan rejected")
+	}
+	r = call(19, "vision_sequence", object{"after": "plan-3"})
+	if !r.Success || e.count.Load() != 5 || !r.hasImage() ||
+		!strings.Contains(r.Items[len(r.Items)-1]["text"].(string), "Finished 5 batches, 5 steps") {
 		t.Fatal("plan did not complete", r.Items[0]["text"])
 	}
 	checked := 0

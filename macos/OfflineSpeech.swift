@@ -74,16 +74,55 @@ final class OfflineSpeech {
 // Only complete, read-only command phrases can use the shorter pause.
 // Typing, switching apps, free-form speech and media use the usual endpoint.
 enum CommandPause {
+    static let shortSilence = 0.22
+    static let shortStability = 0.08
+
     static func shortQuery(_ words: String) -> Bool {
         guard words.utf8.count <= 128 else { return false }
         switch words.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters)) {
         case "покажи центр окна", "покажи центр этого окна", "покажи середину окна", "покажи центра окна",
-             "что видно на экране", "что на экране", "какие окна открыты", "покажи список окон",
-             "какие приложения открыты", "ты видишь vs code", "show window center",
-             "show the center of the window", "list windows", "what windows are open": return true
+             "покажи центра этого окна", "что видно на экране", "что на экране", "что сейчас на экране",
+             "что ты видишь на экране", "что сейчас видно на экране", "что у меня на экране",
+             "что в этом окне", "что видно в окне", "опиши экран", "опиши активное окно", "опиши это окно",
+             "какие окна открыты", "покажи список окон", "какие у меня открыты окна", "какие окна ты видишь",
+             "какие приложения открыты", "ты видишь vs code", "show window center", "show the center of the window",
+             "list windows", "what windows are open", "what is on my screen", "what's on my screen",
+             "describe my screen", "describe the active window": return true
         default: return false
         }
     }
+}
+
+// Estimate the room level only from sustained, nearly constant sound. A
+// quiet speaker needs a lower threshold than a loud one. Never change the
+// audio sent to the recognizer or use this detector on playback/dictation.
+struct CommandActivity {
+    private var low: CGFloat = 1
+    private var high: CGFloat = 0
+    private var duration = 0.0
+    private var samples = 0
+    private var background: CGFloat = 0
+    private var peak: CGFloat = 0
+
+    mutating func audible(_ level: CGFloat, seconds: Double) -> Bool {
+        low = min(low, level)
+        high = max(high, level)
+        duration += seconds
+        samples += 1
+        if duration >= 0.24 && samples >= 3 {
+            if low >= high * 0.75 && high < 0.20 { background = high }
+            low = 1
+            high = 0
+            duration = 0
+            samples = 0
+        }
+        background = min(background, level * 1.5)
+        peak = max(peak, level)
+        let threshold = max(background * 1.25, min(0.10, max(0.02, peak * 0.12)))
+        return level > threshold
+    }
+
+    mutating func finish() { peak = 0 }
 }
 
 // One serial decoder per audio source. Feed the original audio duration
@@ -105,6 +144,7 @@ final class SpeechStream {
     private var last = ""
     private var stableFor = 0.0
     private var shortQuery = false
+    private var activity = CommandActivity()
 
     fileprivate init(model: OfflineSpeech, handle: OfflineSpeech.Handle, rate: Double, rapid: Bool) {
         self.model = model
@@ -127,7 +167,8 @@ final class SpeechStream {
                  waitForPause: Bool = false, command: Bool = false) throws -> Update? {
         guard !pcm.isEmpty, pcm.count <= 262144 else { throw OfflineSpeech.Failure.invalidAudio }
         let duration = Double(pcm.count) / rate
-        if level > 0.10 { spoken = true; quiet = 0 }
+        let audible = command ? activity.audible(level, seconds: duration) : level > 0.10
+        if audible { spoken = true; quiet = 0 }
         else { quiet += duration }
         elapsed += duration
         stableFor += duration
@@ -135,15 +176,27 @@ final class SpeechStream {
         let end = pcm.withUnsafeBufferPointer { model.accept(handle, $0.baseAddress!, Int32($0.count)) }
         guard end >= 0 else { throw OfflineSpeech.Failure.invalidAudio }
         let boundary = segmentDuration >= segmentLimit && (!waitForPause || quiet >= 0.18 || segmentDuration >= 45)
-        let early = command && shortQuery && stableFor >= 0.20 && quiet >= 0.28
-        let complete = end == 1 || (spoken && (quiet >= pause || early)) || boundary
-        guard complete || elapsed > 0.055 else { return nil }
+        let rapidCommand = command && spoken && pause < 0.4
+        let early = rapidCommand && shortQuery && stableFor >= CommandPause.shortStability && quiet >= CommandPause.shortSilence
+        var complete = end == 1 || (spoken && quiet >= pause) || boundary
+        // A final word can arrive during the pause. Poll more frequently only
+        // while a new hypothesis still has time to qualify for an early end.
+        let settling = rapidCommand && quiet >= 0.10 && quiet + CommandPause.shortStability < pause
+        guard complete || early || elapsed > (settling ? 0.02 : 0.055) else { return nil }
         elapsed = 0
-        let output = end == 1 ? model.result : (complete ? model.final : model.partial)
-        guard let ptr = output(handle) else { throw OfflineSpeech.Failure.invalidAudio }
-        let value = try JSONDecoder().decode(ResultText.self, from: Data(bytes: ptr, count: strlen(ptr)))
-        let text = (value.text ?? value.partial ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        func read(_ output: OfflineSpeech.Output) throws -> String {
+            guard let ptr = output(handle) else { throw OfflineSpeech.Failure.invalidAudio }
+            let value = try JSONDecoder().decode(ResultText.self, from: Data(bytes: ptr, count: strlen(ptr)))
+            return (value.text ?? value.partial ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        var text = try read(end == 1 ? model.result : (complete ? model.final : model.partial))
+        // Check the newest buffer before committing a previously stable query.
+        if early && !complete && text == last {
+            text = try read(model.final)
+            complete = true
+        }
         if complete {
+            activity.finish()
             segmentDuration = 0
             spoken = false
             quiet = 0
@@ -153,9 +206,9 @@ final class SpeechStream {
             stableFor = 0
             if text.isEmpty && !reset { return nil }
         } else {
-            if text.isEmpty { shortQuery = false; return nil }
-            guard text != last else { return nil }
+            if text.isEmpty { shortQuery = false; stableFor = 0; return nil }
             shortQuery = command && pause < 0.4 && CommandPause.shortQuery(text)
+            guard text != last else { return nil }
             stableFor = 0
             last = text
         }

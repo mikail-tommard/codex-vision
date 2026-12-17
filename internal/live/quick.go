@@ -9,7 +9,49 @@ import (
 	"example.com/codex-vision/internal/platform"
 )
 
-type shortcut struct{ kind, label string }
+type shortcut struct {
+	kind, label string
+	repeat      int
+}
+
+// Only exact navigation phrases can repeat locally. Never strip a quantity
+// from a button label, quoted text, or a request with another clause.
+func navigation(words string) shortcut {
+	var repetitions int
+	for _, quantity := range []struct {
+		name string
+		n    int
+	}{
+		{"два раза", 2}, {"дважды", 2}, {"2 раза", 2}, {"три раза", 3}, {"трижды", 3}, {"3 раза", 3},
+		{"четыре раза", 4}, {"4 раза", 4}, {"пять раз", 5}, {"5 раз", 5},
+		{"twice", 2}, {"two times", 2}, {"three times", 3}, {"four times", 4}, {"five times", 5},
+	} {
+		if base, ok := strings.CutSuffix(words, " "+quantity.name); ok {
+			words, repetitions = base, quantity.n
+			break
+		}
+		if before, after, ok := strings.Cut(words, " "+quantity.name+" "); ok &&
+			(before == "прокрути" || before == "пролистай") && (after == "вверх" || after == "вниз") {
+			words, repetitions = before+" "+after, quantity.n
+			break
+		}
+	}
+	switch words {
+	case "прокрути вверх", "пролистай вверх", "листай вверх", "прокрути страницу вверх",
+		"прокрутить вверх", "пролистать вверх", "листать вверх", "scroll up":
+		return shortcut{kind: "up", repeat: repetitions}
+	case "прокрути вниз", "пролистай вниз", "листай вниз", "прокрути страницу вниз",
+		"прокрутить вниз", "пролистать вниз", "листать вниз", "scroll down":
+		return shortcut{kind: "down", repeat: repetitions}
+	case "на страницу вниз", "страницу вниз", "page down":
+		return shortcut{kind: "PAGEDOWN", repeat: repetitions}
+	case "на страницу вверх", "страницу вверх", "page up":
+		return shortcut{kind: "PAGEUP", repeat: repetitions}
+	case "нажми таб", "нажми tab", "нажми табуляцию", "нажми клавишу табуляции", "press tab":
+		return shortcut{kind: "TAB", repeat: repetitions}
+	}
+	return shortcut{}
+}
 
 func buttonHint(kind string) bool {
 	switch kind {
@@ -32,17 +74,8 @@ func parseShortcut(text string, assist, review bool) shortcut {
 		return shortcut{kind: "center"}
 	}
 	if assist {
-		switch lower {
-		case "прокрути вверх", "пролистай вверх", "scroll up":
-			return shortcut{kind: "up"}
-		case "прокрути вниз", "пролистай вниз", "scroll down":
-			return shortcut{kind: "down"}
-		case "на страницу вниз", "страницу вниз", "page down":
-			return shortcut{kind: "PAGEDOWN"}
-		case "на страницу вверх", "страницу вверх", "page up":
-			return shortcut{kind: "PAGEUP"}
-		case "нажми таб", "press tab":
-			return shortcut{kind: "TAB"}
+		if q := navigation(lower); q.kind != "" {
+			return q
 		}
 	}
 	for _, p := range []struct{ prefix, kind string }{
@@ -79,14 +112,14 @@ func parseShortcut(text string, assist, review bool) shortcut {
 		if p.kind == "folder" || p.kind == "text" {
 			switch label {
 			case "докс", "док с", "дог с":
-				return shortcut{"text", "docs"}
+				return shortcut{kind: "text", label: "docs"}
 			}
 		}
 		if p.kind == "folder" {
 			if strings.ContainsAny(label, "/\\") || len(strings.Fields(label)) != 1 {
 				return shortcut{}
 			}
-			return shortcut{"text", label}
+			return shortcut{kind: "text", label: label}
 		}
 		// General button clicks require local review. With per-action prompts
 		// disabled, accelerate only explicit playback/zoom controls. Let the model
@@ -98,7 +131,7 @@ func parseShortcut(text string, assist, review bool) shortcut {
 				return shortcut{}
 			}
 		}
-		return shortcut{p.kind, label}
+		return shortcut{kind: p.kind, label: label}
 	}
 	return shortcut{}
 }
@@ -109,7 +142,7 @@ func speechHint(text string) shortcut {
 	q := parseShortcut(text, true, true)
 	switch q.kind {
 	case "point", "click":
-		return shortcut{"hint", q.label}
+		return shortcut{kind: "hint", label: q.label}
 	}
 	if buttonHint(q.kind) || q.kind == "center" {
 		return q
@@ -124,7 +157,9 @@ func (d *Desktop) quick(ctx context.Context, q shortcut, speed string) toolReply
 func (d *Desktop) quickOn(ctx context.Context, q shortcut, speed string, stream *mcpserver.LiveStream) toolReply {
 	var r platform.Rect
 	var err error
-	if q.kind == "text" && stream != nil {
+	if q.repeat != 0 {
+		err = d.svc.LiveNavigation(ctx, q.kind, speed, q.repeat)
+	} else if q.kind == "text" && stream != nil {
 		r, err = stream.LocateText(ctx, q.label)
 	} else {
 		kind := q.kind
@@ -134,6 +169,9 @@ func (d *Desktop) quickOn(ctx context.Context, q shortcut, speed string, stream 
 		r, err = d.svc.LiveShortcut(ctx, kind, q.label, speed)
 	}
 	if err != nil {
+		if q.repeat != 0 {
+			return message(false, "Серия остановлена. Часть действий могла выполниться. Проверьте окно перед продолжением.")
+		}
 		if q.kind == "text" {
 			return message(false, "Не нашёл единственное совпадение. Проверьте надпись, доступ к экрану и настройку images.")
 		}

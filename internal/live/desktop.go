@@ -4,6 +4,7 @@ package live
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -124,6 +125,9 @@ type toolReply struct {
 	// Track automatic observations delivered with a tool result.
 	sampled  bool
 	sequence uint64
+	// Only consecutive foreground tool results in one turn are comparable.
+	imageKey [sha256.Size]byte
+	observed bool
 }
 
 func message(success bool, text string) toolReply {
@@ -229,6 +233,7 @@ func (d *Desktop) call(ctx context.Context, name string, raw json.RawMessage, sp
 		return message(false, "MCP request failed or was cancelled. Check arguments and foreground. Do not retry input.")
 	}
 	out := toolReply{Success: !r.IsError}
+	var window, bounds json.RawMessage
 	for _, item := range r.Content {
 		switch c := item.(type) {
 		case *mcp.TextContent:
@@ -238,12 +243,24 @@ func (d *Desktop) call(ctx context.Context, name string, raw json.RawMessage, sp
 				var frame struct {
 					Width, Height int
 					Kind          string
+					Bounds        json.RawMessage `json:"source_bounds"`
 				}
-				if json.Unmarshal([]byte(text), &meta) == nil && json.Unmarshal(meta["frame"], &frame) == nil && frame.Width > 0 {
-					if frame.Kind == "detail" {
-						meta["detail_view"], _ = json.Marshal("Native crop around the change. Use coordinates=image relative to this crop only. For a target outside it get a full desktop_observe.")
+				if out.Success && json.Unmarshal([]byte(text), &meta) == nil && meta != nil {
+					// Keep local profiling out of the model's growing history.
+					// Preserve the full outcome, context and geometry.
+					delete(meta, "timings")
+					if name == "desktop_act" && meta["view"] == nil && meta["outcome"] != nil {
+						delete(meta, "observation")
 					}
-					meta["actual_image_size"], _ = json.Marshal(fmt.Sprintf("%d x %d pixels. Origin (0,0) at top left. Use image pixels.", frame.Width, frame.Height))
+					if json.Unmarshal(meta["frame"], &frame) == nil && frame.Width > 0 {
+						if speed == "rapid" && frame.Kind == "full" && len(meta["window"]) > 0 {
+							window, bounds = meta["window"], frame.Bounds
+						}
+						if frame.Kind == "detail" {
+							meta["detail_view"], _ = json.Marshal("Native crop around the change. Use coordinates=image relative to this crop only. For a target outside it get a full desktop_observe.")
+						}
+						meta["actual_image_size"], _ = json.Marshal(fmt.Sprintf("%d x %d pixels. Origin (0,0) at top left. Use image pixels.", frame.Width, frame.Height))
+					}
 					b, _ := json.Marshal(meta)
 					text = string(b)
 				}
@@ -251,6 +268,14 @@ func (d *Desktop) call(ctx context.Context, name string, raw json.RawMessage, sp
 			out.Items = append(out.Items, object{"type": "inputText", "text": text})
 		case *mcp.ImageContent:
 			if d.svc.Config.Images {
+				if len(window) > 0 && len(bounds) > 0 && len(c.Data) > 0 {
+					hash := sha256.New()
+					hash.Write(window)
+					hash.Write(bounds)
+					hash.Write(c.Data)
+					hash.Sum(out.imageKey[:0])
+					out.observed = name == "desktop_observe"
+				}
 				out.Items = append(out.Items, object{"type": "inputImage", "imageUrl": imageURL(c.MIMEType, c.Data)})
 			}
 		}

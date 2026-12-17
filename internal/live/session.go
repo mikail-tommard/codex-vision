@@ -54,6 +54,7 @@ type turn struct {
 	requestText                 string
 	preferences                 string
 	snapshot                    *mcpserver.LiveSnapshot
+	lastImage                   [32]byte
 	samples                     int
 	started, stopping, lastFeed time.Time
 	pending, buffered           string
@@ -86,6 +87,7 @@ type completion struct {
 }
 
 func (t *turn) hold(d *Desktop) {
+	t.lastImage = [32]byte{}
 	if t.holding {
 		return
 	}
@@ -694,6 +696,9 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 				}
 				continue
 			}
+			if active == j.turn && !j.obsolete {
+				active.compactObservation(&done.result)
+			}
 			if err := respond(j.id, done.result); err != nil {
 				return err
 			}
@@ -786,7 +791,7 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 						planSequence++
 						token := "plan-" + strconv.FormatUint(planSequence, 10)
 						t.startSequence(d, plan, token)
-						if err := respond(p.ID, message(true, "Accepted, still running. No outcome yet. Prepare independent edits now. Call vision_sequence with after="+token+" and optional batches to collect the result before replying.")); err != nil {
+						if err := respond(p.ID, message(true, "Queued, no outcome yet. Call vision_sequence with after="+token+" to collect before replying, or append independent batches with this token and plan_next=true.")); err != nil {
 							return err
 						}
 					} else {
@@ -841,7 +846,7 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 				emit(object{"type": "tool", "name": n.Tool})
 				frame := t.frameForResult()
 				go func(shot *mcpserver.LiveSnapshot) {
-					result := d.scopeTool(run, n.Tool, n.Arguments, t.speed, t.scope, shot, t.stream)
+					result := d.panelTool(run, n.Tool, n.Arguments, t.speed, t.scope, shot, t.stream, t.quick)
 					if t.prepareInput && (n.Tool == "window_focus" || n.Tool == "mouse_drag") {
 						d.afterFocus(run, n.Arguments, t.speed, &result)
 					}

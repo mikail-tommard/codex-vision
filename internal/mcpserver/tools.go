@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"context"
+	"example.com/codex-vision/internal/observation"
 	"example.com/codex-vision/internal/platform"
 	"fmt"
 	"github.com/google/jsonschema-go/jsonschema"
@@ -223,7 +224,21 @@ func bind[T any](s *mcp.Server, svc *Service, name, desc string, read bool, fn f
 			code = "failed"
 			out = fail(err)
 		}
-		svc.Log.Info("audit", "tool", name, "code", code)
+		log := svc.Log
+		if svc.ForegroundCapture && (name == "desktop_act" || name == "desktop_observe") && out != nil {
+			// Closed categories and local durations only. Never log the input,
+			// window identity, pixels or raw error text.
+			log = log.With("local_ms", time.Since(started).Milliseconds())
+			meta, _ := out.StructuredContent.(map[string]any)
+			if r, ok := meta["interaction"].(observation.ActionWaitResult); ok {
+				log = log.With("timed_out", r.TimedOut, "posted", r.Posted, "baseline_ms", r.Timings.BaselineMS,
+					"input_ms", r.Timings.InputMS, "wait_ms", r.Timings.WaitMS, "delivery_ms", r.Timings.DeliveryMS)
+			}
+			if msg, ok := meta["error"].(string); ok {
+				log = log.With("reason", diagnosticReason(msg))
+			}
+		}
+		log.Info("audit", "tool", name, "code", code)
 		return out, nil, nil
 	})
 }

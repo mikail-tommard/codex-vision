@@ -13,6 +13,24 @@ import (
 // or a screen string. Only the explicit text search needs an image.
 // All input uses the ordinary action pipeline, including native revalidation.
 func (s *Service) LiveShortcut(ctx context.Context, kind, label, speed string) (platform.Rect, error) {
+	return s.liveShortcut(ctx, kind, label, speed, 1)
+}
+
+// LiveNavigation is restricted to a final, explicit panel command. It never
+// clicks, types, switches apps, reads pixels or retries failed input.
+func (s *Service) LiveNavigation(ctx context.Context, kind, speed string, count int) error {
+	if count < 2 || count > 5 {
+		return errors.New("invalid navigation count")
+	}
+	switch kind {
+	case "up", "down", "PAGEUP", "PAGEDOWN", "TAB":
+		_, err := s.liveShortcut(ctx, kind, "", speed, count)
+		return err
+	}
+	return errors.New("unsupported repeated navigation")
+}
+
+func (s *Service) liveShortcut(ctx context.Context, kind, label, speed string, count int) (platform.Rect, error) {
 	var empty platform.Rect
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(s.Config.TimeoutMS)*time.Millisecond)
 	defer cancel()
@@ -119,6 +137,27 @@ func (s *Service) LiveShortcut(ctx context.Context, kind, label, speed string) (
 	s.views.mu.Lock()
 	s.views.current = nil
 	s.views.mu.Unlock()
-	_, err = s.action(ctx, a)
-	return target, err
+	for i := range count {
+		if i > 0 {
+			// Give the target a turn through its event loop and stop before
+			// the next input if focus or the document changed.
+			select {
+			case <-ctx.Done():
+				return empty, ctx.Err()
+			case <-time.After(50 * time.Millisecond):
+			}
+			if err := s.chargeRead(); err != nil {
+				return empty, err
+			}
+			fresh, err := s.agentWindow(ctx, w.ID)
+			if err != nil || !sameAgentWindow(fresh, w) || fresh.Title != w.Title || s.Session.ObservationError() != nil ||
+				s.recovery.status().Required || s.Observer.Status().State == "running" {
+				return empty, errors.New("navigation context changed")
+			}
+		}
+		if _, err := s.action(ctx, a); err != nil {
+			return empty, err
+		}
+	}
+	return target, nil
 }

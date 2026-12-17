@@ -8,7 +8,7 @@
 
 [![CI](https://github.com/mikail-tommard/codex-vision/actions/workflows/ci.yml/badge.svg)](https://github.com/mikail-tommard/codex-vision/actions/workflows/ci.yml)
 [![Go](https://img.shields.io/badge/Go-1.26.5%2B-00ADD8?logo=go&logoColor=white)](go.mod)
-[![Live](https://img.shields.io/badge/macOS_Live-1.6.1-2478e5)](docs/live.md)
+[![Live](https://img.shields.io/badge/macOS_Live-1.6.3-2478e5)](docs/live.md)
 [![MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 [Панель для Mac](#панель-live-для-macos) · [Подключить MCP](#mcp-сервер) · [Платформы](#платформы) · [Управление](#как-разрешить-управление) · [Приватность](#остановка-и-приватность)

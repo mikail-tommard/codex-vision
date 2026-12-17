@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"example.com/codex-vision/internal/mcpserver"
+	"example.com/codex-vision/internal/observation"
 )
 
 // Match the entire request, including common dictated variants. A mention
@@ -95,6 +96,86 @@ func (d *Desktop) afterFocus(ctx context.Context, raw json.RawMessage, speed str
 		r.Items = append(r.Items, object{"type": "inputText", "text": view[0]["text"]},
 			object{"type": "inputImage", "imageUrl": view[1]["url"]})
 	}
+}
+
+// Only an ordinary, standalone Live action can use the shorter wait. Local
+// sequences must still see a stable transition before posting another batch.
+func (d *Desktop) panelTool(ctx context.Context, name string, raw json.RawMessage, speed, scope string, shot *mcpserver.LiveSnapshot, stream *mcpserver.LiveStream, quick bool) toolReply {
+	if name != "desktop_act" || !quick || speed != "rapid" || (scope != "" && scope != "desktop") {
+		return d.scopeTool(ctx, name, raw, speed, scope, shot, stream)
+	}
+	var args map[string]json.RawMessage
+	if len(raw) > 131072 || json.Unmarshal(raw, &args) != nil || args == nil {
+		return d.scopeTool(ctx, name, raw, speed, scope, shot, stream)
+	}
+	for _, k := range []string{"wait_ms", "settle_ms", "ready_when", "expect", "watch_region", "image_on_timeout"} {
+		if _, explicit := args[k]; explicit {
+			return d.scopeTool(ctx, name, raw, speed, scope, shot, stream)
+		}
+	}
+	if wait, ok := args["wait_for"]; ok && string(wait) != `"change"` {
+		return d.scopeTool(ctx, name, raw, speed, scope, shot, stream)
+	}
+	args["wait_ms"], _ = json.Marshal(min(500, max(100, d.svc.Config.TimeoutMS-500)))
+	request, err := json.Marshal(args)
+	if err != nil {
+		return message(false, "Invalid action arguments")
+	}
+	r := d.scopeTool(ctx, name, request, speed, scope, shot, stream)
+	if !r.Success || r.hasImage() || ctx.Err() != nil || len(r.Items) != 1 {
+		return r
+	}
+	var meta struct {
+		Window      string                       `json:"window_id"`
+		Completed   int                          `json:"completed_steps"`
+		Interaction observation.ActionWaitResult `json:"interaction"`
+	}
+	var steps []json.RawMessage
+	value, _ := r.Items[0]["text"].(string)
+	if json.Unmarshal([]byte(value), &meta) != nil || json.Unmarshal(args["steps"], &steps) != nil ||
+		meta.Window == "" || meta.Completed == 0 || meta.Completed != len(steps) ||
+		!meta.Interaction.Posted || !meta.Interaction.TimedOut || meta.Interaction.MayHaveChanged ||
+		meta.Interaction.Stage != "waiting_own_change" {
+		return r
+	}
+	// A timeout consumes the original view. Make one independent, pinned
+	// observation, never replay the input or turn the timeout into success.
+	status := d.svc.Observer.Status()
+	if status.State != "running" || status.WatchWindowID != meta.Window ||
+		status.WatchRegion == nil || *status.WatchRegion != status.CaptureBounds {
+		return r
+	}
+	_, _, previous, epoch, err := d.svc.Observer.FocusState(status.ID)
+	if err != nil || epoch != status.FocusVersion || previous == nil || previous.ID != meta.Window {
+		return r
+	}
+	check, cancel := context.WithTimeout(ctx, 450*time.Millisecond)
+	defer cancel()
+	if d.svc.LiveRefreshWindow(check, *previous) != meta.Window {
+		return r
+	}
+	pinned, _ := json.Marshal(object{"window_id": meta.Window})
+	fresh := d.call(check, "desktop_observe", pinned, speed)
+	view := fresh.initialImage()
+	if len(view) == 2 && d.svc.LiveRefreshWindow(check, *previous) == meta.Window && check.Err() == nil {
+		r.imageKey = fresh.imageKey
+		r.Items = append(r.Items, object{"type": "inputText", "text": "Only the visual change detector timed out. Do not retry input. A separate desktop_observe was just completed. Inspect this NEW image now. If the result is visible, use it immediately. " + view[0]["text"].(string)},
+			object{"type": "inputImage", "imageUrl": view[1]["url"]})
+	}
+	return r
+}
+
+// Each observation really ran. Retain all fresh metadata, including the new
+// view ID, but avoid resending exactly the same image on consecutive reads.
+// Never suppress an action result, an initial image or a human correction.
+func (t *turn) compactObservation(r *toolReply) {
+	previous := t.lastImage
+	t.lastImage = r.imageKey
+	if !t.quick || !r.Success || !r.observed || previous == ([32]byte{}) || previous != r.imageKey ||
+		len(r.Items) != 2 || r.Items[1]["type"] != "inputImage" {
+		return
+	}
+	r.Items[1] = object{"type": "inputText", "text": "Fresh capture confirmed the exact same image in the same window. Use the preceding pixels with this NEW view_id. Do not poll again for the same result or replay input."}
 }
 
 // The app server can cancel in-flight generation on turn/steer. A passive

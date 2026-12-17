@@ -237,6 +237,16 @@ func (s *Service) LiveWindows(ctx context.Context) ([]platform.Window, error) {
 // It never changes focus or creates a view. Observation and actuation still
 // validate the requested window independently.
 func (s *Service) LiveInputWindow(ctx context.Context) string {
+	return s.liveInputWindow(ctx, nil)
+}
+
+// LiveRefreshWindow rejects a changed document or capture scope before the
+// panel requests an additional observation of an unconfirmed action.
+func (s *Service) LiveRefreshWindow(ctx context.Context, expected platform.Window) string {
+	return s.liveInputWindow(ctx, &expected)
+}
+
+func (s *Service) liveInputWindow(ctx context.Context, expected *platform.Window) string {
 	if !s.ForegroundCapture || s.Config.Mode != "assist" || !s.Config.Images || s.recovery.status().Required {
 		return ""
 	}
@@ -247,6 +257,9 @@ func (s *Service) LiveInputWindow(ctx context.Context) string {
 		return err
 	})
 	if err != nil || !w.Bounds.Valid() || w.Process == "" || !slices.Contains(s.Config.AllowedProcesses, w.Process) {
+		return ""
+	}
+	if expected != nil && (!sameAgentWindow(w, *expected) || w.Title != expected.Title) {
 		return ""
 	}
 	return w.ID

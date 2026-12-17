@@ -1,6 +1,7 @@
 package observation
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"image"
@@ -14,8 +15,18 @@ func markerSignature(s Sample, o Options) fingerprint {
 	return signature(view(s.Image, s.Bounds, *o.ReadyRegion))
 }
 
+// A background publication can finish while the very same edit is being
+// encoded for the panel. Require exact native pixels, not JPEG similarity
+// or just the coarse comparison grid, before acknowledging that publication.
+func sameNativeSample(a, b image.Image) bool {
+	x, ok := a.(*image.RGBA)
+	y, other := b.(*image.RGBA)
+	return ok && other && x.Rect == y.Rect && x.Stride == y.Stride && bytes.Equal(x.Pix, y.Pix)
+}
+
 type sampledState struct {
 	frame       *Frame
+	source      image.Image
 	sig, marker fingerprint
 	serial      uint64
 	epoch       uint64
@@ -91,8 +102,8 @@ func (m *Manager) sample(ctx context.Context, id string, epoch, after uint64) (s
 			m.mu.Unlock()
 			return sampledState{}, fmt.Errorf("observation %s; do not repeat the action", state)
 		}
-		if m.preview != nil && len(m.preview.Data) > 0 && len(m.sampleSig.rgb) > 0 && m.previewSequence > after {
-			out := sampledState{frame: m.preview, sig: m.sampleSig, marker: m.markerSig, serial: m.previewSequence, epoch: epoch, generation: m.generation}
+		if m.preview != nil && (len(m.preview.Data) > 0 || m.actionSource != nil) && len(m.sampleSig.rgb) > 0 && m.previewSequence > after {
+			out := sampledState{frame: m.preview, source: m.actionSource, sig: m.sampleSig, marker: m.markerSig, serial: m.previewSequence, epoch: epoch, generation: m.generation}
 			m.mu.Unlock()
 			return out, nil
 		}
@@ -122,14 +133,26 @@ func (m *Manager) deliverSample(ctx context.Context, id string, s sampledState) 
 		m.mu.Unlock()
 		return status, nil, fmt.Errorf("observation changed before delivery")
 	}
-	plan := focusedDelivery(s.frame, m.opts)
-	var source image.Image
-	if !s.detail.Empty() && m.preview == s.frame && m.previewSequence == s.serial {
-		source = m.actionSource
-	}
+	opts := m.opts
 	m.delivering = true
 	m.mu.Unlock()
-	frame, err := plan.renderAction(ctx, source, s.detail)
+	// Bind the pixels to their exact capture, even if a newer sample arrives
+	// while we encode. Never publish an empty frame as the next delta base.
+	deferred := len(s.frame.Data) == 0
+	var frame *Frame
+	var err error
+	if deferred {
+		var encoded *Frame
+		encoded, err = encodeSample(ctx, Sample{Image: s.source, Bounds: s.frame.Bounds, Cursor: s.frame.Cursor}, opts)
+		if err == nil {
+			full := *s.frame
+			full.Data, full.MIME, full.Width, full.Height = encoded.Data, encoded.MIME, encoded.Width, encoded.Height
+			s.frame = &full
+		}
+	}
+	if err == nil {
+		frame, err = focusedDelivery(s.frame, opts).renderAction(ctx, s.source, s.detail)
+	}
 	if err == nil {
 		err = m.check()
 	}
@@ -147,6 +170,9 @@ func (m *Manager) deliverSample(ctx context.Context, id string, s sampledState) 
 		return m.status, nil, fmt.Errorf("observation changed during delivery")
 	}
 	copyFrame := *frame
+	if deferred {
+		m.status.EncodedFrames++
+	}
 	if copyFrame.Diagnostics != nil {
 		copyFrame.Diagnostics.Delivery = "action_result"
 		copyFrame.Diagnostics.Image = "action_context"
@@ -175,6 +201,11 @@ func (m *Manager) deliverSample(ctx context.Context, id string, s sampledState) 
 		}
 		m.dirty = image.Rectangle{}
 		m.pendingFull = false
+	} else if m.latest.Sequence == s.frame.Sequence+1 && m.preview == m.latest &&
+		bytes.Equal(m.baseline.rgb, s.sig.rgb) && bytes.Equal(m.latest.Data, s.frame.Data) &&
+		sameNativeSample(s.source, m.actionSource) {
+		copyFrame.Sequence = m.latest.Sequence
+		copyFrame.ChangeFraction = m.latest.ChangeFraction
 	}
 
 	m.deliveredSequence = max(m.deliveredSequence, copyFrame.Sequence)
@@ -185,7 +216,7 @@ func (m *Manager) deliverSample(ctx context.Context, id string, s sampledState) 
 	}
 	// Clear accumulated deltas only through the delivered sample; newer data must
 	// still be eligible for an ordinary observation_next call.
-	if m.latest != nil && m.latest.Sequence <= frame.Sequence {
+	if m.latest != nil && m.latest.Sequence <= copyFrame.Sequence {
 		m.dirty = image.Rectangle{}
 		m.pendingFull = false
 	}
@@ -237,12 +268,18 @@ func (m *Manager) ActAndWait(ctx context.Context, id string, o ActionWaitOptions
 	threshold := m.opts.ChangeThreshold
 	hasMarker := m.opts.ReadyRegion != nil
 	m.waiters++
+	if o.Interactive {
+		m.interactiveWaiters++
+	}
 	m.lastActivity = time.Now()
 	m.mu.Unlock()
 	defer func() {
 		m.mu.Lock()
 		if m.generation == generation {
 			m.waiters--
+			if o.Interactive {
+				m.interactiveWaiters--
+			}
 			if m.waiters == 0 {
 				m.actionSource = nil
 				m.immediateSample = false
@@ -261,6 +298,7 @@ func (m *Manager) ActAndWait(ctx context.Context, id string, o ActionWaitOptions
 		return result, m.Status(), nil, err
 	}
 	result.Timings.BaselineMS = time.Since(started).Milliseconds()
+	before.source = nil // only its grid and geometry are needed during input
 	inputStarted = time.Now()
 	result.Attempted = true
 	result.MayHaveChanged = true

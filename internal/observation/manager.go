@@ -168,6 +168,7 @@ type Manager struct {
 	sampleSig                  fingerprint
 	markerSig                  fingerprint
 	waiters                    int
+	interactiveWaiters         int
 	immediateSample            bool
 	actionSource               image.Image // only the current sample during a panel action
 	verifyUntil                time.Time
@@ -318,6 +319,7 @@ func (m *Manager) Start(ctx context.Context, o Options, sources ...func(context.
 	m.generation++
 	m.focusEpoch++
 	m.waiters = 0
+	m.interactiveWaiters = 0
 	m.actionSource = nil
 	m.immediateSample = false
 	m.verifyUntil = time.Time{}
@@ -461,9 +463,11 @@ func (m *Manager) loop(ctx context.Context, generation uint64, o Options, source
 					m.persistent = persistence{}
 				}
 				publish = contextChanged || (fraction > 0 && fraction >= o.ChangeThreshold)
-				// Preview and action waits may consume a raw sample before it
-				// satisfies the persistence threshold for normal delivery.
-				encode := publish || sampleOptions.Preview || m.waiters > 0
+				// Rapid panel checks compare the raw grid. Keep the latest
+				// pixels until a check actually selects a frame for delivery.
+				deferred := m.interactiveWaiters > 0 && sampleOptions.Mode == "task" && !sampleOptions.Preview
+				encode := publish || sampleOptions.Preview || (m.waiters > 0 && !deferred)
+				frame.Cursor = sample.Cursor
 				frame.Width, frame.Height = m.status.Width, m.status.Height
 				m.mu.Unlock()
 				if encode {
@@ -569,29 +573,37 @@ func (m *Manager) loop(ctx context.Context, generation uint64, o Options, source
 			}
 			if m.waiters > 0 {
 				interval = min(o.Interval, 250*time.Millisecond)
-				// Only the short verification window after a fast panel action
-				// uses a higher sampling rate. Idle capture remains adaptive.
-				if time.Now().Before(m.verifyUntil) {
-					interval = 75 * time.Millisecond
-				}
 			}
 			frame.Sequence = m.status.Sequence
 			m.sampleSig = sig
 			m.markerSig = markerSignature(sample, sampleOptions)
 			m.preview = frame
 			m.actionSource = nil
-			if m.waiters > 0 && !m.verifyUntil.IsZero() && sampleOptions.Mode == "task" {
+			if m.interactiveWaiters > 0 && sampleOptions.Mode == "task" {
 				m.actionSource = sample.Image
 			}
 			m.previewSequence++
 			m.status.PreviewSequence = m.previewSequence
-			m.status.CurrentIntervalMS = interval.Milliseconds()
-			ticker.Reset(interval)
+			// Accelerate only the brief post-input check, never idle capture.
+			delay := interval
+			if m.waiters > 0 && time.Now().Before(m.verifyUntil) {
+				delay = verificationDelay(time.Since(captureStarted))
+			}
+			m.status.CurrentIntervalMS = delay.Milliseconds()
+			ticker.Reset(delay)
 			m.signalLocked()
 			m.mu.Unlock()
 		}
 	}
 }
+
+// Two sample periods cover the fastest 100 ms stability check. The timer
+// starts after encoding, but stability is measured from the start of capture.
+// Leave a gap even when a slow capture consumes the whole period.
+func verificationDelay(elapsed time.Duration) time.Duration {
+	return max(10*time.Millisecond, 50*time.Millisecond-elapsed)
+}
+
 func (m *Manager) finish(generation uint64, state, reason string, err error) {
 	m.mu.Lock()
 	if generation != m.generation || m.status.State == "stopped" || m.status.State == "error" {

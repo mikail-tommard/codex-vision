@@ -1,6 +1,7 @@
 package observation
 
 import (
+	"bytes"
 	"context"
 	"example.com/codex-vision/internal/platform"
 	"image"
@@ -9,6 +10,14 @@ import (
 	"testing"
 	"time"
 )
+
+func TestVerificationDelay(t *testing.T) {
+	for elapsed, want := range map[time.Duration]time.Duration{0: 50, 9: 41, 40: 10, 87: 10} {
+		if got := verificationDelay(elapsed * time.Millisecond); got != want*time.Millisecond {
+			t.Errorf("after %d ms got %v, want %d ms", elapsed, got, want)
+		}
+	}
+}
 
 func TestFocusFiltersClockButKeepsFullPreview(t *testing.T) {
 	var clock atomic.Uint32
@@ -178,5 +187,93 @@ func TestCancelledActionWaitDoesNotInvokeInput(t *testing.T) {
 	r, _, f, e := m.ActAndWait(ctx, s.ID, ActionWaitOptions{Settle: 100 * time.Millisecond, Wait: time.Second}, func(context.Context) error { calls++; return nil })
 	if e == nil || calls != 0 || f != nil || r.Attempted {
 		t.Fatal(r, e, calls)
+	}
+}
+
+func TestRapidWaitEncodesOnlyDeliveredSamples(t *testing.T) {
+	for _, send := range []bool{false, true} {
+		var value atomic.Uint32
+		var cursor atomic.Int32
+		m := New(source(&value, &cursor), nil)
+		o := options()
+		o.Mode = "task"
+		o.WatchRegion = &platform.Rect{X: 40, Y: 20, Width: 120, Height: 100}
+		start, _, err := m.Start(t.Context(), o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, st, f, err := m.ActAndWait(t.Context(), start.ID, ActionWaitOptions{
+			Interactive: true, SingleChange: true, Settle: 100 * time.Millisecond, Wait: 400 * time.Millisecond, SuppressTimeoutImage: !send,
+		}, func(context.Context) error { cursor.Store(80); return nil })
+		if err != nil || !result.TimedOut || result.OwnChangeObserved || result.RetryAction || st.LocalFrames <= st.EncodedFrames {
+			t.Fatal(result, st, err)
+		}
+		if send {
+			if f == nil || f.Bounds != *o.WatchRegion || len(f.Data) == 0 || f.Cursor == nil || f.Cursor.X != 80 || st.EncodedFrames != 2 {
+				t.Fatal("missing or stale final sample", st)
+			}
+		} else if f != nil || st.EncodedFrames != 1 {
+			t.Fatal("intermediate frames were encoded", st)
+		}
+		m.mu.Lock()
+		retained := m.actionSource != nil || m.interactiveWaiters != 0
+		m.mu.Unlock()
+		m.Close()
+		if retained {
+			t.Fatal("retained raw frame after action")
+		}
+	}
+}
+
+func TestNativeFingerprintMatchesGeneric(t *testing.T) {
+	im := image.NewRGBA(image.Rect(-80, -75, 690, 440))
+	sub := im.SubImage(image.Rect(-35, -60, 555, 395)).(*image.RGBA)
+	for y := sub.Rect.Min.Y; y < sub.Rect.Max.Y; y++ {
+		for x := sub.Rect.Min.X; x < sub.Rect.Max.X; x++ {
+			sub.SetRGBA(x, y, color.RGBA{byte(x), byte(y), byte(x * y), byte(x - y)})
+		}
+	}
+	mask := image.Rect(10, 30, 120, 125)
+	a, b := signature(sub, mask), signature(struct{ image.Image }{sub}, mask)
+	if a.active != b.active || a.width != b.width || a.height != b.height || !bytes.Equal(a.rgb, b.rgb) {
+		t.Fatal("grid or mask changed")
+	}
+}
+
+func TestConcurrentPublicationMatchesOnlyIdenticalActionFrame(t *testing.T) {
+	for _, tc := range []string{"same", "pixel", "intervening"} {
+		t.Run(tc, func(t *testing.T) {
+			var value atomic.Uint32
+			var cursor atomic.Int32
+			get := source(&value, &cursor)
+			m := New(get, nil)
+			defer m.Close()
+			o := options()
+			o.Interval = 10 * time.Second
+			st, _, err := m.Start(t.Context(), o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			selected, _ := get(t.Context())
+			published, _ := get(t.Context())
+			if tc == "pixel" {
+				// A one-unit difference can be invisible in JPEG and the coarse grid.
+				published.Image.(*image.RGBA).SetRGBA(245, 144, color.RGBA{1, 0, 0, 255})
+			}
+			m.mu.Lock()
+			s := sampledState{frame: m.preview, source: selected.Image, sig: m.sampleSig, epoch: m.focusEpoch, generation: m.generation}
+			next := *m.preview
+			next.Sequence++
+			if tc == "intervening" {
+				next.Sequence++
+			}
+			m.preview, m.latest, m.actionSource = &next, &next, published.Image
+			m.status.Sequence = next.Sequence
+			m.mu.Unlock()
+			_, frame, err := m.deliverSample(t.Context(), st.ID, s)
+			if err != nil || (frame.Sequence == next.Sequence) != (tc == "same") {
+				t.Fatal("wrong publication acknowledged", tc, err)
+			}
+		})
 	}
 }

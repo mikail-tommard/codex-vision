@@ -12,16 +12,17 @@ struct Endpoint {
         if level > 0.10 { heard = now }
     }
     func ready(_ now: Double, shortQuery: Bool = false) -> Bool {
-        let quiet = fast ? (shortQuery ? 0.28 : 0.38) : 0.62
-        let stable = fast ? 0.25 : 0.40
+        let quiet = fast ? (shortQuery ? CommandPause.shortSilence : 0.38) : 0.62
+        let stable = fast ? (shortQuery ? CommandPause.shortStability : 0.25) : 0.40
         return changed > 0 && now - changed >= stable && now - heard >= quiet
     }
 }
 
-// The small Russian model lacks the inflected forms of Figma. Match only
-// the app slot of a spoken request, keeping the verb and any follow-up intact.
+// Match only the app slot of a spoken request. Never rewrite a dictated
+// sentence, invent an action verb or change any follow-up.
 enum SpokenAppNames {
-    static let hints = ["Figma", "Фигма", "Фигму", "Фигме", "Фигмы", "VS Code", "Visual Studio Code"]
+    static let hints = ["Figma", "Фигма", "Фигму", "Фигме", "Фигмы", "VS Code", "Visual Studio Code",
+                        "Telegram", "Discord", "Photoshop"]
 
     private static let target = try! NSRegularExpression(pattern: #"""
         ^\s*(?:(?:эй|кодекс|codex|ну|а|теперь|давай(?:те)?|пожалуйста|можешь|можете)[\s,]+)*
@@ -31,7 +32,8 @@ enum SpokenAppNames {
         (?:[\s,]+(?:мне|нас|меня|пожалуйста|сейчас|обратно|снова))*[\s,]+
         (?:(?:в|во|на)\s+)?(?:(?<kind>приложение|программу|редактор|окно|вкладку)\s+)?
         (?<name>фигм[ауые]|фигмой|фиг\s+(?:му|ма|мы|ме|мо|мою|мой|мои)|фигу|фильм[уаые]|
-            ма|мы|му|ви\s+эс\s+код|визуал\s+студи[оя]\s+код)
+            ма|мы|му|ви\s+эс\s+код|визуал\s+студи[оя]\s+код|
+            телеграмм?|фотошоп|дискорд|дис\s+корд|диска\s+р[дт]|дис\s+канд)
         (?=$|[\s,!?…]|\.(?:\s|$))
         """#, options: [.caseInsensitive, .allowCommentsAndWhitespace])
 
@@ -44,6 +46,18 @@ enum SpokenAppNames {
         }
         let name = text[range].lowercased()
         if name.hasPrefix("ви") { return text.replacingCharacters(in: range, with: "VS Code") }
+        if name.hasPrefix("телеграм") || name == "фотошоп" || name.hasPrefix("дис") {
+            let action = group("action")
+            guard ["перей", "переключ", "зай", "верн", "откр", "запу"].contains(where: action.hasPrefix),
+                  !["окно", "вкладку"].contains(group("kind")) else { return text }
+            if name.contains(" ") {
+                // A split name is too ambiguous inside a longer request.
+                let tail = text[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+                guard tail.isEmpty, action.hasPrefix("переключ") || action.hasPrefix("перей") else { return text }
+            }
+            let app = name.hasPrefix("дис") ? "Discord" : (name == "фотошоп" ? "Photoshop" : "Telegram")
+            return text.replacingCharacters(in: range, with: app)
+        }
         let corrected = text.replacingCharacters(in: range, with: "Figma")
         switch name {
         case "мы", "ма", "му":
@@ -71,6 +85,9 @@ enum SpokenPanelCommands {
     static func correct(_ raw: String, language: String) -> String {
         guard language == "ru-RU", raw.utf8.count <= 160 else { return raw }
         switch raw {
+        case "покажи центра окна": return "покажи центр окна"
+        case "покажи центра этого окна": return "покажи центр этого окна"
+        case "какие об на открыты", "какие об на открытой", "какие окна открытой": return "какие окна открыты"
         case "убери последние рисунок": return "убери последний рисунок"
         case "сброс цвета ответов": return "сбрось цвета ответов"
         default: break
@@ -96,6 +113,7 @@ final class MicrophoneDecoder {
     private let lock = NSLock()
     private var current: Int?
     private var local: (language: String, model: OfflineSpeech)?
+    private var prepared: (rate: Double, stream: SpeechStream)?
 
     func select(_ token: Int?) {
         lock.lock()
@@ -103,23 +121,45 @@ final class MicrophoneDecoder {
         lock.unlock()
     }
 
-    private func accepts(_ token: Int) -> Bool {
+    private func accepts(_ token: Int?) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         return current == token
     }
 
+    private func load(_ language: String, contents: URL) throws {
+        if local?.language != language {
+            prepared = nil
+            local = (language, try OfflineSpeech(language: language, contents: contents))
+        }
+    }
+
+    private func freshStream(language: String, rate: Double, rapid: Bool) throws -> SpeechStream {
+        guard let model = local?.model else { throw OfflineSpeech.Failure.unavailable }
+        let stream = try model.stream(rate: rate, rapid: rapid)
+        if language == "ru-RU" { try stream.primeMicrophone() }
+        return stream
+    }
+
+    // Warm up on the serial decoder queue, without opening the audio device.
+    // Only an unused stream containing synthetic silence may enter this slot.
+    func prepare(language: String, rate: Double?, contents: URL = OfflineSpeech.contents) throws {
+        guard accepts(nil) else { return }
+        try load(language, contents: contents)
+        guard accepts(nil), let rate = rate, prepared?.rate != rate else { return }
+        prepared = (rate, try freshStream(language: language, rate: rate, rapid: true))
+    }
+
     func stream(_ token: Int, language: String, rate: Double, rapid: Bool,
                 contents: URL = OfflineSpeech.contents) throws -> SpeechStream? {
         guard accepts(token) else { return nil }
-        if local?.language != language {
-            local = (language, try OfflineSpeech(language: language, contents: contents))
-        }
-        // A quick off/on during model loading can reuse the weights. Always
-        // give a new microphone session its own phrase and silence history.
-        guard accepts(token), let stream = try local?.model.stream(rate: rate, rapid: rapid) else { return nil }
-        if language == "ru-RU" { try stream.primeMicrophone() }
-        return stream
+        try load(language, contents: contents)
+        guard accepts(token) else { return nil }
+        let ready = prepared
+        prepared = nil
+        if rapid, let ready = ready, ready.rate == rate { return ready.stream }
+        let stream = try freshStream(language: language, rate: rate, rapid: rapid)
+        return accepts(token) ? stream : nil
     }
 
     func process(_ token: Int, stream: SpeechStream, pcm: [Int16], level: CGFloat,
@@ -155,6 +195,7 @@ final class Voice {
     private let engine = AVAudioEngine()
     private let decodeQueue = DispatchQueue(label: "vision.voice.offline", qos: .userInitiated)
     private let decoder = MicrophoneDecoder()
+    private var lastOfflineRate: Double?
     private var recognition: SFSpeechRecognitionTask?
     private var audio: SFSpeechAudioBufferRecognitionRequest?
     private var recognizer: SFSpeechRecognizer?
@@ -209,15 +250,31 @@ final class Voice {
         }
     }
 
+    func prepare() {
+        guard rapid, !requested, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+        prepareOffline()
+    }
+
+    private func prepareOffline() {
+        let selected = language, rate = lastOfflineRate
+        guard OfflineSpeech.available(selected) else { return }
+        decodeQueue.async { [decoder] in
+            // A failed warm-up is retried and reported on a real request.
+            try? decoder.prepare(language: selected, rate: rate)
+        }
+    }
+
     func start() {
         guard !requested else { return }
         requested = true
         generation += 1
         let token = generation
-        if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+        let access = AVCaptureDevice.authorizationStatus(for: .audio)
+        if access == .authorized {
             beginAuthorized(token)
             return
         }
+        if rapid && access == .notDetermined { prepareOffline() }
         AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
             DispatchQueue.main.async {
                 guard let self = self, self.generation == token else { return }
@@ -383,6 +440,7 @@ final class Voice {
             return
         }
         listening = true
+        if stream != nil { lastOfflineRate = format.sampleRate }
         onListening(true)
         resetIdle(token)
     }
@@ -428,6 +486,7 @@ final class Voice {
     }
 
     func stop() {
+        let warm = listening && lastOfflineRate != nil
         requested = false
         endSegment()
         listening = false
@@ -437,6 +496,7 @@ final class Voice {
             onDictationEnd()
         }
         onListening(false)
+        if warm { prepare() }
     }
 
     private func fail(_ message: String) {

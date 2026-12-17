@@ -76,7 +76,7 @@ func TestEarlyButtonHintsNeverAct(t *testing.T) {
 			t.Fatal(text, q)
 		}
 	}
-	if q := speechHint("Обведи кнопку Поиск"); q != (shortcut{"ring", "поиск"}) {
+	if q := speechHint("Обведи кнопку Поиск"); q != (shortcut{kind: "ring", label: "поиск"}) {
 		t.Fatal(q)
 	}
 	for _, text := range []string{"найди надпись Вход", "scroll up", "press tab", "нажми кнопку Пауза и отправь", "не нажми кнопку Готово", "покажи папку docs"} {

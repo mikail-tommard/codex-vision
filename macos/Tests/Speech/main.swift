@@ -58,6 +58,11 @@ checkCommand("об виде кнопку поиск", "обведи кнопку
 checkCommand("почерк не кнопку поиск", "подчеркни кнопку поиск")
 checkCommand("сделай текст ответ жёлтым", "сделай текст ответа жёлтым")
 checkCommand("убери последние рисунок", "убери последний рисунок")
+checkCommand("покажи центра этого окна", "покажи центр этого окна")
+checkCommand("какие об на открыты", "какие окна открыты")
+checkCommand("переключись на диска рд", "переключись на Discord")
+checkCommand("перейди в телеграмм", "перейди в Telegram")
+checkCommand("открой фотошоп и покажи слои", "открой Photoshop и покажи слои")
 checkCommand("сброс цвета ответов", "сбрось цвета ответов")
 checkCommand("об виде кнопку поиск и отправь", "об виде кнопку поиск и отправь")
 checkCommand("введи сделай текст ответ жёлтым", "введи сделай текст ответ жёлтым")
@@ -78,6 +83,9 @@ voice.receiveOffline(.init(text: "перейди на фильму", complete: f
 voice.receiveOffline(.init(text: "перейди на фильм", complete: true))
 guard phrases.last == "перейди на фильм" else { fatalError("Ignored movie correction") }
 for literal in ["перейди к фильму", "перейди на фильм", "открой фильм", "покажи фильмы",
+                "напечатай перейди в телеграм", "не переходи в дискорд", "перейди на вкладку телеграмм",
+                "переключись на диска рд и нажми", "покажи телеграмму", "открой диска рт", "нажми этап",
+                "привет какие об на открыты", "набери покажи центра окна", "про груди вниз два раза",
                 "перейди на вкладку фильмы", "перейди на вкладку с фильмом", "перейди на страницу фильма",
                 "покажи окно фильма", "открой окно фильма", "найди фильму замену", "покажи фигу",
                 "переключись на окно фильма", "перейди на фильмы покажи субтитры", "вредина фильмы",
@@ -95,13 +103,19 @@ print("Russian offline speech fixture passed")
 func testMicrophoneRestarts() throws {
     let decoder = MicrophoneDecoder()
     var previous: SpeechStream?
-    let names = ["screen-query", "button", "center", "screen-query"]
+    let names = ["screen-query", "button", "center", "screen-query", "page-twice", "tab-three"]
     for (index, name) in names.enumerated() {
         let token = index + 1
         let source = try AVAudioFile(forReading: samples.appendingPathComponent(name + ".aiff"))
         let format = source.processingFormat
+        if index > 0 {
+            // A changed device rate must discard an incompatible warm stream.
+            let rate = index == 2 ? 48000 : format.sampleRate
+            try decoder.prepare(language: "ru-RU", rate: rate, contents: contents)
+        }
         let start = ProcessInfo.processInfo.systemUptime
         decoder.select(token)
+        try decoder.prepare(language: "invalid", rate: 0, contents: contents)
         if let old = previous {
             // Invalid PCM would throw if a queued job reached the old decoder.
             for _ in 0..<32 {
@@ -132,6 +146,8 @@ func testMicrophoneRestarts() throws {
         guard completed.count == 1,
               (name == "screen-query" && completed[0] == "что на экране") ||
               (name == "button" && completed[0] == "покажи кнопку поиск") ||
+              (name == "page-twice" && completed[0] == "прокрути страницу вниз два раза") ||
+              (name == "tab-three" && completed[0] == "нажми клавишу табуляции три раза") ||
               (name == "center" && completed[0].hasPrefix("покажи центр") && completed[0].hasSuffix("окна")) else {
             fatalError("unexpected restart result \(completed)")
         }
