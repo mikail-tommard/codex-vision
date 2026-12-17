@@ -100,7 +100,7 @@ func TestModelSmallEdit(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
-	d, e, _ := setupTextEditor(t, 36)
+	d, e, _ := setupTextEditor(t, 36, 1)
 	input, writer := io.Pipe()
 	output, events := io.Pipe()
 	exit := make(chan error, 1)

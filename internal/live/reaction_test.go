@@ -18,13 +18,14 @@ import (
 // the sampled pixels. That is not enough to confirm a visual transition.
 type textEditor struct {
 	cardEditor
-	size    int
+	bounds  platform.Rect
+	edit    image.Rectangle
 	renamed atomic.Bool
 }
 
 func (e *textEditor) Active(ctx context.Context) (platform.Window, error) {
 	w, err := e.cardEditor.Active(ctx)
-	w.Bounds = platform.Rect{Width: 1920, Height: 1080}
+	w.Bounds = e.bounds
 	if e.renamed.Load() {
 		w.Title = "A different document"
 	}
@@ -40,7 +41,7 @@ func (e *textEditor) Capture(ctx context.Context, r platform.Rect) (image.Image,
 	img := image.NewRGBA(image.Rect(0, 0, r.Width, r.Height))
 	draw.Draw(img, img.Bounds(), image.White, image.Point{}, draw.Src)
 	if e.count.Load() > 0 {
-		draw.Draw(img, image.Rect(240, 150, 240+e.size, 150+e.size), image.Black, image.Point{}, draw.Src)
+		draw.Draw(img, e.edit, image.Black, image.Point{}, draw.Src)
 	}
 	return img, ctx.Err()
 }
@@ -48,12 +49,17 @@ func (e *textEditor) CursorPosition(ctx context.Context) (platform.Point, error)
 	return platform.Point{X: 400, Y: 200}, ctx.Err()
 }
 
-func setupTextEditor(t *testing.T, size int) (*Desktop, *textEditor, string) {
+func setupTextEditor(t *testing.T, size, divisor int) (*Desktop, *textEditor, string) {
 	t.Helper()
 	base, _ := testDesktop(t, true)
 	cfg := base.svc.Config
 	cfg.Allow = []string{"keyboard_type"}
-	e := &textEditor{size: size}
+	// Round up the far edge so the last sampled pixel stays inside the edit.
+	side := (size + divisor - 1) / divisor
+	e := &textEditor{
+		bounds: platform.Rect{Width: 1920 / divisor, Height: 1080 / divisor},
+		edit:   image.Rect(0, 0, side, side).Add(image.Pt(240/divisor, 150/divisor)),
+	}
 	e.posted = make(chan time.Time, 1)
 	d, err := Connect(t.Context(), cfg, e, base.svc.Log)
 	if err != nil {
@@ -70,7 +76,7 @@ func TestPanelEditLatency(t *testing.T) {
 		size int
 	}{{"large", 140}, {"character", 12}, {"unchanged", 0}} {
 		t.Run(tc.name, func(t *testing.T) {
-			d, e, v := setupTextEditor(t, tc.size)
+			d, e, v := setupTextEditor(t, tc.size, editFrameDivisor)
 			args := raw(object{"view_id": v, "steps": []object{{"action": "type", "text": "x"}}})
 			start := time.Now()
 			r := d.panelTool(t.Context(), "desktop_act", args, "rapid", "", nil, nil, true)
@@ -84,7 +90,7 @@ func TestPanelEditLatency(t *testing.T) {
 				t.Fatal("bad edit", r.Success, len(e.Actions))
 			}
 			a := meta.Interaction
-			t.Logf("1920x1080 input to panel result %v, baseline %dms, wait %dms, timed_out=%v, image=%v", time.Since(start).Round(time.Millisecond), a.Timings.BaselineMS, a.Timings.WaitMS, a.TimedOut, r.hasImage())
+			t.Logf("%dx%d input to panel result %v, baseline %dms, wait %dms, timed_out=%v, image=%v", e.bounds.Width, e.bounds.Height, time.Since(start).Round(time.Millisecond), a.Timings.BaselineMS, a.Timings.WaitMS, a.TimedOut, r.hasImage())
 			if !a.Posted || a.RetryAction || a.ResponseVerified || a.TimedOut != (tc.size < 100) {
 				t.Fatal(a)
 			}
@@ -111,7 +117,7 @@ func TestPanelEditLatency(t *testing.T) {
 func TestPanelTimeoutGuards(t *testing.T) {
 	for _, mode := range []string{"explicit", "region", "focus", "document", "cancel", "disabled", "optout"} {
 		t.Run(mode, func(t *testing.T) {
-			d, e, v := setupTextEditor(t, 0)
+			d, e, v := setupTextEditor(t, 0, editFrameDivisor)
 			args := object{"view_id": v, "steps": []object{{"action": "type", "text": "x"}}}
 			switch mode {
 			case "explicit":
@@ -145,7 +151,7 @@ func TestPanelTimeoutGuards(t *testing.T) {
 }
 
 func TestRepeatedPanelObservation(t *testing.T) {
-	d, e, v := setupTextEditor(t, 12)
+	d, e, v := setupTextEditor(t, 12, editFrameDivisor)
 	task := turn{quick: true}
 	edit := d.panelTool(t.Context(), "desktop_act", raw(object{"view_id": v, "steps": []object{{"action": "type", "text": "x"}}}), "rapid", "", nil, nil, true)
 	task.compactObservation(&edit)
