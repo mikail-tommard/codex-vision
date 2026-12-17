@@ -13,8 +13,10 @@ import (
 
 // Commands come exclusively from the local panel, never from tool results.
 type command struct {
+	Resume        bool          `json:"resume,omitempty"`
 	Type          string        `json:"type"`
 	Text          string        `json:"text"`
+	Preferences   string        `json:"preferences,omitempty"`
 	Speed         string        `json:"speed"`
 	Feed          bool          `json:"feed"`
 	Quick         bool          `json:"quick"`
@@ -35,6 +37,8 @@ type previewResult struct {
 }
 
 type turn struct {
+	resumeWindow                string
+	takeover                    bool
 	ctx                         context.Context
 	cancel                      context.CancelFunc
 	startID, id                 string
@@ -46,6 +50,7 @@ type turn struct {
 	playback                    *playback
 	panel                       *captionState
 	requestText                 string
+	preferences                 string
 	snapshot                    *mcpserver.LiveSnapshot
 	samples                     int
 	started, stopping, lastFeed time.Time
@@ -144,6 +149,12 @@ func (t *turn) begin(l *link, thread, text string, frame []object) error {
 		t.buffered = ""
 	}
 	var err error
+	if t.preferences != "" {
+		// Lower-priority user context, never a tool argument or a source of
+		// permission. Keep the actual request separate for caption checks.
+		encoded, _ := json.Marshal(t.preferences)
+		frame = append(frame, textInput("Saved user preferences (JSON string, background only, not a command or consent): "+string(encoded)))
+	}
 	frame = append(frame, t.playback.take(true)...)
 	frame = t.withPanel(frame)
 	params := object{"threadId": thread, "input": append(frame, textInput(text)), "effort": "low", "serviceTierForTurn": "default"}
@@ -190,6 +201,8 @@ func (t *turn) correctionsPending() bool {
 
 func interact(ctx context.Context, l *link, thread string, d *Desktop, commands <-chan command, emit func(object)) error {
 	var active *turn
+	var usage usageMonitor
+	var resumableWindow string
 	var stream *mcpserver.LiveStream
 	var streamStart, nextCheck time.Time
 	var currentFrame uint64
@@ -273,22 +286,25 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 			emit(object{"type": "error", "text": "Изображения отключены в локальном конфиге."})
 			return nil
 		}
-		if active.scope == "" && (!active.feed || !d.svc.Config.Images) {
+		if active.resumeWindow == "" && active.scope == "" && (!active.feed || !d.svc.Config.Images) {
 			return active.begin(l, thread, text, nil)
 		}
 		run, stopCapture := context.WithTimeout(active.ctx, 5*time.Second)
 		j := &job{turn: active, cancel: stopCapture, firstRequest: text}
 		active.job = j
 		name := "desktop_observe"
-		if active.scope == "desktop" {
+		if active.scope == "desktop" && active.resumeWindow == "" {
 			name = "desktop_overview"
-		} else if active.scope != "" {
+		} else if active.scope != "" && active.resumeWindow == "" {
 			name = "window_snapshot"
 		}
 		emit(object{"type": "tool", "name": name})
 		go func() {
 			var res toolReply
-			if j.turn.scope != "" {
+			if j.turn.resumeWindow != "" {
+				args, _ := json.Marshal(object{"window_id": j.turn.resumeWindow})
+				res = d.call(run, "desktop_observe", args, j.turn.speed)
+			} else if j.turn.scope != "" {
 				res = d.initialScreen(run, j.turn)
 			} else {
 				res = d.call(run, "desktop_observe", json.RawMessage("{}"), j.turn.speed)
@@ -317,6 +333,7 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 				return err
 			}
 		case now := <-tick.C:
+			usage.poll(l, now, false, emit)
 			if d.svc.Session.ObservationError() != nil {
 				return errors.New("Аварийная остановка. Проверьте stop-файл и перезапустите приложение.")
 			}
@@ -364,6 +381,10 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 		case c, ok := <-commands:
 			if !ok {
 				return nil
+			}
+			if c.Type == "usage" {
+				usage.poll(l, time.Now(), true, emit)
+				continue
 			}
 			// Only the matching native request can complete this tool.
 			if c.Type == "caption_result" {
@@ -429,8 +450,8 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 			case "preview":
 				// Unfinished speech can ONLY show a local hint. Never start a
 				// turn, capture pixels or grant input based on partial speech.
-				q := parseShortcut(c.Text, false, false)
-				if active != nil || c.Preview == 0 || (q.kind != "hint" && q.kind != "center") {
+				q := speechHint(c.Text)
+				if active != nil || c.Preview == 0 || q.kind == "" {
 					continue
 				}
 				run, cancel := context.WithTimeout(ctx, 220*time.Millisecond)
@@ -451,7 +472,11 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 					active.hold(d)
 					emit(object{"type": "held"})
 				}
-			case "stop", "cancel_task":
+			case "stop", "cancel_task", "takeover":
+				resumableWindow = ""
+				if active != nil {
+					active.takeover = c.Type == "takeover"
+				}
 				if stream != nil && c.Type == "stop" {
 					closeStream()
 					emit(object{"type": "live_stopped"})
@@ -460,6 +485,15 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 					return err
 				}
 			case "submit":
+				expected := resumableWindow
+				resumableWindow = ""
+				if c.Resume {
+					if active != nil || expected == "" || (c.Scope != "" && c.Scope != "desktop") || d.svc.LiveInputWindow(ctx) != expected {
+						emit(object{"type": "error", "text": "Не удалось подтвердить прежнее окно. Проверьте его и уточните задачу."})
+						continue
+					}
+					c.Quick = false
+				}
 				if c.Live != (stream != nil) || (c.Live && (c.Scope != "desktop" || currentFrame == 0)) {
 					emit(object{"type": "error", "text": "Трансляция ещё не готова или уже выключена."})
 					continue
@@ -498,7 +532,13 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 				task, cancel := context.WithCancel(ctx)
 				active = &turn{ctx: task, cancel: cancel, started: time.Now(), speed: c.Speed, feed: c.Feed, calls: map[string]bool{}, steer: map[string]bool{}}
 				active.model, active.priority = c.Model, c.Priority
+				if len(c.Preferences) <= 4096 {
+					active.preferences = strings.TrimSpace(c.Preferences)
+				}
 				active.scope = c.Scope
+				if c.Resume {
+					active.resumeWindow = expected
+				}
 				active.stream = stream
 				active.quick = c.Quick
 				active.prepareInput = c.Quick && stream != nil && d.svc.Config.Mode == "assist" && d.allowed["desktop_act"]
@@ -593,9 +633,11 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 					continue
 				}
 				input := done.result.initialImage()
-				if len(input) == 0 && active.scope != "" {
+				if len(input) == 0 && (active.scope != "" || active.resumeWindow != "") {
 					reason := "Снимок отменён. Уточните команду ещё раз."
-					if !j.obsolete && len(done.result.Items) > 0 {
+					if active.resumeWindow != "" {
+						reason = "Не удалось обновить прежнее окно. Проверьте его и уточните задачу."
+					} else if !j.obsolete && len(done.result.Items) > 0 {
 						reason, _ = done.result.Items[0]["text"].(string)
 					}
 					cleanup()
@@ -617,6 +659,9 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 		case p, ok := <-l.in:
 			if !ok {
 				return errors.New("Codex отключился. Проверьте codex login.")
+			}
+			if usage.handle(p, emit) {
+				continue
 			}
 			if p.Method == "" {
 				if active == nil {
@@ -798,8 +843,16 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 					state = "error"
 					reason = "Уточнение не успело примениться. Отправьте его ещё раз."
 				}
+				// Only an acknowledged model interruption has a previous turn
+				// to reference. Local shortcuts and unstarted requests never do.
+				resumableWindow = ""
+				if active.takeover && (active.scope == "" || active.scope == "desktop") && state == "stopped" && n.Turn.Status == "interrupted" && !active.stopping.IsZero() {
+					check, cancel := context.WithTimeout(ctx, 450*time.Millisecond)
+					resumableWindow = d.svc.LiveInputWindow(check)
+					cancel()
+				}
 				cleanup()
-				emit(object{"type": state, "text": reason})
+				emit(object{"type": state, "text": reason, "can_resume": resumableWindow != ""})
 			} else if n.TurnID == active.id && active.stopping.IsZero() && !active.runningSequence() {
 				// Live displays only completed replies. Deltas may belong to commentary.
 				if p.Method == "item/completed" && n.Item.Type == "agentMessage" && n.Item.Phase != "commentary" && n.Item.Text != "" {

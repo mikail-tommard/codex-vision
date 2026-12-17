@@ -94,10 +94,11 @@ struct Event: Decodable {
     var count, total: Int?
     var local_ms: Int?
     var preview_id: UInt64?
-    var confirm: Bool?
+    var confirm, can_resume: Bool?
     var model: String?
     var models: [String: Bool]?
     var windows: [PanelWindow]?
+    var windows_usage: [UsageWindow]?
 }
 
 // One helper for one interaction history. Frames go directly from Go to
@@ -206,6 +207,10 @@ final class Session {
         sendQueue.async { try? sink.write(contentsOf: line) }
     }
 
+    func readUsage() {
+        if ready { send(Data("{\"type\":\"usage\"}\n".utf8)) }
+    }
+
     func listWindows() {
         let line = Data("{\"type\":\"windows\"}\n".utf8)
         if ready { send(line) } else { pending.append(line) }
@@ -218,9 +223,11 @@ final class Session {
 
     func submit(_ text: String, speed: String, feed: Bool, quick: Bool, model: String, priority: Bool,
                 scope: String = "", live: Bool = false, audio: PlaybackTranscript? = nil,
-                panel: CaptionState? = nil) {
+                panel: CaptionState? = nil, preferences: String = "", resume: Bool = false) {
         var command: [String: Any] = ["type": "submit", "text": text, "speed": speed, "feed": feed, "quick": quick,
                                      "model": model, "priority": priority, "scope": scope, "live": live]
+        if resume { command["resume"] = true }
+        if !preferences.isEmpty { command["preferences"] = preferences }
         if let audio = audio { command["audio"] = audio.payload }
         if let panel = panel { command["panel"] = panel.payload }
         guard var data = try? JSONSerialization.data(withJSONObject: command), data.count < 65534 else {
@@ -259,9 +266,10 @@ final class Session {
         send(data)
     }
 
-    func stop(keepLive: Bool = false) {
+    func stop(keepLive: Bool = false, takeover: Bool = false) {
         pending.removeAll()
-        if ready { send(Data((keepLive ? "{\"type\":\"cancel_task\"}\n" : "{\"type\":\"stop\"}\n").utf8)) }
+        if ready && takeover { send(Data("{\"type\":\"takeover\"}\n".utf8)) }
+        else if ready { send(Data((keepLive ? "{\"type\":\"cancel_task\"}\n" : "{\"type\":\"stop\"}\n").utf8)) }
         else { close(); receive(Event(type: "stopped")) }
     }
 

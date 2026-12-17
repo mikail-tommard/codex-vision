@@ -65,6 +65,31 @@ enum SpokenAppNames {
     }
 }
 
+// Confusions observed with the small Russian decoder. Only repair complete
+// local presentation commands, never arbitrary dictation or action verbs.
+enum SpokenPanelCommands {
+    static func correct(_ raw: String, language: String) -> String {
+        guard language == "ru-RU", raw.utf8.count <= 160 else { return raw }
+        switch raw {
+        case "убери последние рисунок": return "убери последний рисунок"
+        case "сброс цвета ответов": return "сбрось цвета ответов"
+        default: break
+        }
+        let words = raw.split(separator: " ")
+        guard words.count == 4, let tail = words.last, tail.allSatisfy({ $0.isLetter }) else { return raw }
+        switch words.prefix(3).joined(separator: " ") {
+        case "сделай текст ответ":
+            if ["белым", "черным", "чёрным", "желтым", "жёлтым", "зеленым", "зелёным", "розовым", "синим"].contains(String(tail)) {
+                return "сделай текст ответа " + tail
+            }
+        case "об виде кнопку", "об веди кнопку": return "обведи кнопку " + tail
+        case "почерк не кнопку": return "подчеркни кнопку " + tail
+        default: break
+        }
+        return raw
+    }
+}
+
 // Speech authorization and audio capture start only on a microphone gesture.
 // The local helper receives text for previews and completed commands. Audio
 // buffers stay in the speech recognizer. Apple service requires separate opt-in.
@@ -136,7 +161,8 @@ final class Voice {
             stop()
             onStop()
         } else {
-            let text = SpokenAppNames.correct(update.text, language: language, preview: phrase)
+            let local = SpokenPanelCommands.correct(update.text, language: language)
+            let text = SpokenAppNames.correct(local, language: language, preview: phrase)
             phrase = update.complete ? "" : text
             if update.complete && !text.isEmpty { onPhrase(text) }
             else { onText(text) }

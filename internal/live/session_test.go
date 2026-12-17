@@ -206,7 +206,7 @@ func TestLiveProtocolAndInterruption(t *testing.T) {
 	if next(t, out)["result"].(toolReply).Success {
 		t.Fatal("duplicate")
 	}
-	commands <- command{Type: "stop"}
+	commands <- command{Type: "takeover"}
 	if v := next(t, out); v["method"] != "turn/interrupt" {
 		t.Fatal(v)
 	}
@@ -214,7 +214,13 @@ func TestLiveProtocolAndInterruption(t *testing.T) {
 		t.Fatal("cancelled action succeeded")
 	}
 	in <- packet{Method: "turn/completed", Params: raw(object{"threadId": "thread", "turn": object{"id": "turn", "status": "interrupted"}})}
-	for next(t, ui)["type"] != "stopped" {
+	for {
+		if event := next(t, ui); event["type"] == "stopped" {
+			if event["can_resume"] != true {
+				t.Fatal("missing acknowledged interruption")
+			}
+			break
+		}
 	}
 	call(14, "turn", "b", "desktop_act")
 	if next(t, out)["result"].(toolReply).Success {
@@ -222,6 +228,16 @@ func TestLiveProtocolAndInterruption(t *testing.T) {
 	}
 	if d.svc.Observer.Status().State == "running" {
 		t.Fatal("still capturing")
+	}
+	s.block.Store(false)
+	commands <- command{Type: "submit", Text: "continue", Resume: true}
+	step := next(t, out)
+	if step["method"] != "turn/start" {
+		t.Fatal("missing continuation")
+	}
+	input := step["params"].(object)["input"].([]object)
+	if len(input) != 3 || input[1]["type"] != "image" || input[2]["text"] != "continue" || len(s.Actions) > 0 {
+		t.Fatal("continuation must use fresh evidence without replay")
 	}
 }
 
@@ -286,4 +302,50 @@ func TestThreadIsolation(t *testing.T) {
 	if !params["ephemeral"].(bool) || len(params["environments"].([]any)) != 0 || params["config"].(object)["mcp_servers.existing.enabled"] != false || strings.Contains(string(raw(params)), "never-forward") {
 		t.Fatal("unexpected thread permissions")
 	}
+}
+
+func TestContinuationRequiresSameForegroundAndCannotBeReplayed(t *testing.T) {
+	d, host := streamDesktop(t)
+	host.focused.Store(true)
+	ctx, cancel := context.WithCancel(t.Context())
+	in, out := make(chan packet, 8), make(chan object, 8)
+	ui, commands := make(chan object, 16), make(chan command, 4)
+	exit := make(chan error, 1)
+	go func() {
+		exit <- interact(ctx, &link{ctx: ctx, in: in, out: out}, "thread", d, commands, func(v object) { ui <- v })
+	}()
+	defer func() { cancel(); next(t, exit) }()
+	if next(t, ui)["type"] != "ready" {
+		t.Fatal("not ready")
+	}
+	resume := command{Type: "submit", Resume: true, Text: "press tab", Quick: true}
+	reject := func() {
+		t.Helper()
+		commands <- resume
+		if event := next(t, ui); event["type"] != "error" || len(out) != 0 || len(host.Actions) != 0 {
+			t.Fatal("stale continuation", event)
+		}
+	}
+	reject()
+	commands <- command{Type: "submit", Text: "describe the window"}
+	start := next(t, out)
+	in <- packet{ID: raw(start["id"]), Result: raw(object{"turn": object{"id": "task"}})}
+	commands <- command{Type: "takeover"}
+	if next(t, out)["method"] != "turn/interrupt" {
+		t.Fatal("did not interrupt")
+	}
+	in <- packet{Method: "turn/completed", Params: raw(object{"threadId": "thread", "turn": object{"id": "task", "status": "interrupted"}})}
+	for {
+		e := next(t, ui)
+		if e["type"] == "stopped" {
+			if e["can_resume"] != true {
+				t.Fatal("expected one continuation")
+			}
+			break
+		}
+	}
+	host.focused.Store(false)
+	reject()
+	host.focused.Store(true)
+	reject()
 }

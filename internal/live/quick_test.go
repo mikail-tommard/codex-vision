@@ -239,6 +239,21 @@ func TestQuickTargetRequiresEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer real.Close()
+	for _, sample := range []struct{ text, shape string }{
+		{"click button Play", "box"}, {"обведи кнопку Play", "ring"},
+		{"покажи стрелкой на кнопку Play", "arrow"}, {"подчеркни кнопку Play", "stroke"},
+	} {
+		hint := real.quick(t.Context(), speechHint(sample.text), "rapid")
+		if !hint.Success || len(hint.Marks) != 1 || hint.Marks[0].Kind != sample.shape || len(s.Actions) != 0 || real.svc.Observer.Status().ID != "" {
+			t.Fatal("expected local highlight without input", sample)
+		}
+		if sample.shape == "arrow" && (hint.Marks[0].Points[0][0] != 60 || hint.Marks[0].Points[0][1] != 35) {
+			t.Fatal("arrow tip")
+		}
+		if sample.shape == "stroke" && (hint.Marks[0].Y != 49 || hint.Marks[0].Points[0][0] != 109) {
+			t.Fatal("underline")
+		}
+	}
 	action := parseShortcut("click button Play", true, false)
 	app.count = 2
 	if real.quick(t.Context(), action, "rapid").Success {

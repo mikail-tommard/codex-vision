@@ -54,6 +54,13 @@ func checkCommand(_ input: String, _ expected: String) {
     voice.receiveOffline(.init(text: input, complete: true))
     guard phrases.count == before + 1, phrases.last == expected else { fatalError("Bad command for \(input)") }
 }
+checkCommand("об виде кнопку поиск", "обведи кнопку поиск")
+checkCommand("почерк не кнопку поиск", "подчеркни кнопку поиск")
+checkCommand("сделай текст ответ жёлтым", "сделай текст ответа жёлтым")
+checkCommand("убери последние рисунок", "убери последний рисунок")
+checkCommand("сброс цвета ответов", "сбрось цвета ответов")
+checkCommand("об виде кнопку поиск и отправь", "об виде кнопку поиск и отправь")
+checkCommand("введи сделай текст ответ жёлтым", "введи сделай текст ответ жёлтым")
 checkCommand("Перейди на Фильму", "Перейди на Figma")
 checkCommand("Открой фильму, пожалуйста!", "Открой Figma, пожалуйста!")
 checkCommand("Переключись на окно фильмы", "Переключись на окно Figma")

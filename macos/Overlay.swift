@@ -145,36 +145,169 @@ final class HintsView: NSView {
     }
 }
 
+extension Hint {
+    // Keep an empty corner of a long diagonal from capturing hover.
+    func containsPointer(_ p: NSPoint) -> Bool {
+        guard extent.insetBy(dx: -14, dy: -14).contains(p) else { return false }
+        guard kind == "stroke" || kind == "arrow" else { return true }
+        let line = vertices
+        for (a, b) in zip(line, line.dropFirst()) {
+            let dx = b.x - a.x, dy = b.y - a.y
+            let length = dx * dx + dy * dy
+            let projected = (p.x - a.x) * dx + (p.y - a.y) * dy
+            let t = length == 0 ? 0 : min(1, max(0, projected / length))
+            if hypot(p.x - a.x - t * dx, p.y - a.y - t * dy) <= 14 { return true }
+        }
+        return false
+    }
+
+    func closeFrame(in screen: NSRect, top: CGFloat) -> NSRect {
+        let bounds = extent
+        let x = min(max(screen.minX + 2, bounds.minX - 18), screen.maxX - 24)
+        let y = min(max(screen.minY + 2, top - bounds.minY - 4), screen.maxY - 24)
+        return NSRect(x: x, y: y, width: 22, height: 22)
+    }
+}
+
+private final class CloseHintPanel: FloatingPanel {
+    override var canBecomeKey: Bool { false }
+}
+
+// The system cursor stays visible. A small, offset pointer identifies the
+// helper during actions without blocking the actual click target.
+final class ActionPointer: NSView {
+    override var isFlipped: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        let halo = NSBezierPath(ovalIn: NSRect(x: 2, y: 2, width: 30, height: 30))
+        Paint.blue.withAlphaComponent(0.13).setFill()
+        halo.fill()
+        Paint.blue.withAlphaComponent(0.86).setStroke()
+        halo.lineWidth = 2
+        halo.stroke()
+        let arrow = NSBezierPath()
+        arrow.move(to: NSPoint(x: 24, y: 24))
+        for point in [NSPoint(x: 44, y: 31), NSPoint(x: 35, y: 35), NSPoint(x: 31, y: 44)] {
+            arrow.line(to: point)
+        }
+        arrow.close()
+        arrow.lineJoinStyle = .round
+        arrow.lineWidth = 4
+        NSColor.white.setStroke()
+        arrow.stroke()
+        Paint.blue.setFill()
+        arrow.fill()
+    }
+}
+
 final class Overlay {
     private var panels = [FloatingPanel]()
     private var expiry: Timer?
     private var animation: Timer?
     private var cursor: FloatingPanel?
+    private(set) var marks = [Hint]()
+    private var hover: Timer?
+    private var closePanel: CloseHintPanel?
+    private var hovered: Int?
+    private var corridor = NSRect.zero
+    private var lastHit: TimeInterval = 0
 
-    func show(_ hints: [Hint]) {
+    func show(_ hints: [Hint], dismissible: Bool = true) {
         clear()
-        guard !hints.isEmpty, let main = NSScreen.screens.first else { return }
+        guard !hints.isEmpty else { return }
+        marks = hints
+        redraw()
+        if dismissible {
+            hover = Timer.scheduledTimer(withTimeInterval: 0.075, repeats: true) { [weak self] _ in
+                self?.updateHover()
+            }
+        }
+        expiry = Timer.scheduledTimer(withTimeInterval: 14, repeats: false) { [weak self] _ in self?.clear() }
+    }
+
+    private func redraw() {
+        panels.forEach { $0.orderOut(nil) }
+        panels.removeAll()
+        guard let main = NSScreen.screens.first else { return }
         for screen in NSScreen.screens {
             let origin = displayOrigin(screen.frame, primaryTop: main.frame.maxY)
             let frame = NSRect(origin: origin, size: screen.frame.size)
-            guard hints.contains(where: {
+            guard marks.contains(where: {
                 frame.intersects($0.extent.insetBy(dx: -16, dy: -16))
             }) else { continue }
             let window = FloatingPanel(size: screen.frame.size, passive: true)
             window.level = .floating
             window.setFrame(screen.frame, display: false)
             let view = HintsView(frame: NSRect(origin: .zero, size: screen.frame.size))
-            view.hints = hints
+            view.hints = marks
             view.origin = origin
             window.contentView = view
             window.orderFrontRegardless()
             panels.append(window)
         }
-        expiry = Timer.scheduledTimer(withTimeInterval: 14, repeats: false) { [weak self] _ in self?.clear() }
+    }
+
+    func updateHover(at mouse: NSPoint = NSEvent.mouseLocation) {
+        guard let main = NSScreen.screens.first, NSEvent.pressedMouseButtons == 0 else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let button = closePanel, button.isVisible, button.frame.insetBy(dx: -5, dy: -5).contains(mouse) {
+            lastHit = now
+            return
+        }
+        let point = NSPoint(x: mouse.x, y: main.frame.maxY - mouse.y)
+        guard let index = marks.lastIndex(where: { $0.containsPointer(point) }),
+              let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) else {
+            // Give the pointer time to travel from the line to its close button.
+            if !corridor.contains(mouse) || now - lastHit > 1.25 { endHover() }
+            return
+        }
+        lastHit = now
+        let frame = marks[index].closeFrame(in: screen.visibleFrame, top: main.frame.maxY)
+        if hovered == index && closePanel?.frame == frame { return }
+        hovered = index
+        let bounds = marks[index].extent
+        corridor = NSRect(x: bounds.minX, y: main.frame.maxY - bounds.maxY,
+                          width: bounds.width, height: bounds.height).union(frame).insetBy(dx: -18, dy: -18)
+        if closePanel == nil {
+            let window = CloseHintPanel(size: frame.size)
+            window.hasShadow = false
+            window.level = .floating
+            let button = panelButton("xmark.circle.fill", "Убрать этот рисунок", 19)
+            button.frame = NSRect(origin: .zero, size: frame.size)
+            button.wantsLayer = true
+            button.layer?.cornerRadius = 11
+            button.layer?.backgroundColor = NSColor.white.cgColor
+            button.target = self
+            button.action = #selector(dismissHint)
+            window.contentView = button
+            closePanel = window
+        }
+        closePanel?.setFrame(frame, display: false)
+        closePanel?.orderFrontRegardless()
+    }
+
+    private func endHover() {
+        guard hovered != nil else { return }
+        closePanel?.orderOut(nil)
+        hovered = nil
+    }
+
+    @objc private func dismissHint() {
+        if let index = hovered { remove(at: index) }
+    }
+
+    func remove(at index: Int) {
+        guard marks.indices.contains(index) else { return }
+        endHover()
+        marks.remove(at: index)
+        if marks.isEmpty { clear() } else { redraw() }
     }
 
     func clear() {
         expiry?.invalidate()
+        hover?.invalidate()
+        endHover()
+        closePanel = nil
+        marks.removeAll()
         panels.forEach { $0.orderOut(nil) }
         panels.removeAll()
     }
@@ -184,22 +317,17 @@ final class Overlay {
         cursor?.orderOut(nil)
         cursor = nil
         guard enabled else { return }
-        let size = NSSize(width: 34, height: 34)
+        let size = NSSize(width: 48, height: 48)
         let window = FloatingPanel(size: size, passive: true)
         window.level = .floating
-        let circle = NSView(frame: NSRect(origin: .zero, size: size))
-        circle.wantsLayer = true
-        circle.layer?.cornerRadius = 17
-        circle.layer?.borderWidth = 2
-        circle.layer?.borderColor = Paint.blue.withAlphaComponent(0.86).cgColor
-        circle.layer?.backgroundColor = Paint.blue.withAlphaComponent(0.14).cgColor
-        window.contentView = circle
+        window.contentView = ActionPointer(frame: NSRect(origin: .zero, size: size))
         cursor = window
         let update: (Timer) -> Void = { [weak window] _ in
             let p = NSEvent.mouseLocation
-            window?.setFrameOrigin(NSPoint(x: p.x - 17, y: p.y - 17))
+            let origin = NSPoint(x: p.x - 17, y: p.y - 31)
+            if window?.frame.origin != origin { window?.setFrameOrigin(origin) }
         }
-        animation = Timer.scheduledTimer(withTimeInterval: 1 / 30.0, repeats: true, block: update)
+        animation = Timer.scheduledTimer(withTimeInterval: 1 / 60.0, repeats: true, block: update)
         animation?.fire()
         window.orderFrontRegardless()
     }

@@ -10,7 +10,7 @@ work="$PWD/bin/live-build"
 modules="${SWIFT_MODULE_CACHE_PATH:-$work/modules}"
 mkdir -p "$work" "$modules"
 swiftc -module-cache-path "$modules" -target "$(uname -m)-apple-macosx13.0" \
-    macos/Session.swift macos/Overlay.swift macos/Panel.swift macos/ReplyCard.swift macos/ReplyMarkdown.swift macos/CaptionCard.swift macos/SubtitleStrip.swift macos/TextPlacement.swift macos/LiveTranslation.swift macos/Voice.swift macos/OfflineSpeech.swift \
+    macos/Session.swift macos/LivePreferences.swift macos/Overlay.swift macos/Panel.swift macos/ReplyCard.swift macos/ReplyMarkdown.swift macos/CaptionCard.swift macos/SubtitleStrip.swift macos/TextPlacement.swift macos/LiveTranslation.swift macos/Voice.swift macos/OfflineSpeech.swift \
     macos/Playback.swift macos/ComputerAudio.swift macos/VideoSpeech.swift macos/Shortcuts.swift macos/Media.swift macos/MediaNotes.swift \
     macos/Tests/main.swift -o "$work/vision-ui-test"
 if [ "$#" -eq 1 ]; then

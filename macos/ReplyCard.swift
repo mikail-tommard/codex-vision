@@ -5,10 +5,14 @@ import AppKit
 final class ReplyCard: FloatingPanel {
     let scroll = NSScrollView()
     let text = NSTextView()
+    private let tint = NSView()
     private let icon = NSImageView()
+    var theme = ReplyTheme() { didSet { if theme != oldValue { dirty = true } } }
     private let heading = NSTextField(labelWithString: "")
     private let copyButton = panelButton("doc.on.doc", "Скопировать ответ", 13)
     private let expandButton = panelButton("arrow.up.left.and.arrow.down.right", "Развернуть ответ", 12)
+    let resumeButton = NSButton(title: "Продолжить", target: nil, action: nil)
+    var onResume: (() -> Void)?
     private let close = panelButton("xmark", "Закрыть ответ", 11)
     private var copied: Timer?
     private var message = ""
@@ -28,9 +32,8 @@ final class ReplyCard: FloatingPanel {
         level = .floating
         let glass = Glass(size: size, radius: 18, border: false)
         contentView = glass
-        let tint = NSView(frame: glass.bounds)
+        tint.frame = glass.bounds
         tint.wantsLayer = true
-        tint.layer?.backgroundColor = NSColor(srgbRed: 0.985, green: 0.991, blue: 1, alpha: 0.89).cgColor
         tint.autoresizingMask = [.width, .height]
         glass.addSubview(tint)
         icon.image = symbol("sparkles", 14, .semibold)
@@ -40,6 +43,13 @@ final class ReplyCard: FloatingPanel {
         copyButton.action = #selector(copyReply)
         expandButton.action = #selector(toggleSize)
         close.action = #selector(dismissReply)
+        resumeButton.isHidden = true
+        resumeButton.target = self
+        resumeButton.action = #selector(resumeTask)
+        resumeButton.bezelStyle = .rounded
+        resumeButton.refusesFirstResponder = true
+        resumeButton.toolTip = "Проверить окно и продолжить прерванную задачу"
+        glass.addSubview(resumeButton)
         for button in [close, expandButton, copyButton] {
             button.target = self
             button.contentTintColor = Paint.ink.withAlphaComponent(0.68)
@@ -58,14 +68,18 @@ final class ReplyCard: FloatingPanel {
         text.textContainer?.lineFragmentPadding = 0
         text.textContainer?.widthTracksTextView = false
         text.isVerticallyResizable = false
-        text.linkTextAttributes = [.foregroundColor: ReplyMarkdown.linkColor,
-                                   .underlineStyle: NSUnderlineStyle.single.rawValue,
-                                   .underlineColor: ReplyMarkdown.linkColor.withAlphaComponent(0.35)]
         text.setAccessibilityLabel("Текст ответа Codex Vision")
         scroll.documentView = text
         for view in [icon, heading, scroll, close, expandButton, copyButton] as [NSView] {
             glass.addSubview(view)
         }
+    }
+
+    func showing(_ value: String) -> Bool { kind == .plain && message == value }
+
+    @objc private func resumeTask() {
+        guard kind == .interrupted, !resumeButton.isHidden else { return }
+        onResume?()
     }
 
     @objc private func dismissReply() { onClose() }
@@ -95,6 +109,7 @@ final class ReplyCard: FloatingPanel {
     func update(_ body: String, kind newKind: ReplyContent, streaming isStreaming: Bool) {
         guard message != body || kind != newKind || streaming != isStreaming else { return }
         if newKind != kind || !newKind.hasHeader || newKind == .sources { resetReading = true }
+        if newKind != .interrupted { onResume = nil }
         kind = newKind
         message = body
         streaming = isStreaming
@@ -116,9 +131,18 @@ final class ReplyCard: FloatingPanel {
             ? (text.string as NSString).substring(with: selection) : nil
         let pad: CGFloat = header ? 19 : 16
         let top: CGFloat = header ? 44 : 13
-        let bottom: CGFloat = header ? 16 : 13
+        let interrupted = kind == .interrupted
+        let bottom: CGFloat = interrupted ? 47 : (header ? 16 : 13)
         let column = width - (header ? 2 * pad : 52)
-        let body = ReplyMarkdown.render(message, kind: kind, width: column, streaming: streaming)
+        let colors = header ? theme : ReplyTheme()
+        tint.layer?.backgroundColor = colors.paper.color.cgColor
+        icon.contentTintColor = colors.link
+        heading.textColor = colors.secondary
+        for button in [close, expandButton, copyButton] { button.contentTintColor = colors.secondary }
+        text.linkTextAttributes = [.foregroundColor: colors.link,
+                                   .underlineStyle: NSUnderlineStyle.single.rawValue,
+                                   .underlineColor: colors.link.withAlphaComponent(0.5)]
+        let body = ReplyMarkdown.render(message, kind: kind, width: column, streaming: streaming, theme: colors)
         text.textContainer?.containerSize = NSSize(width: column, height: .greatestFiniteMagnitude)
         text.textStorage?.setAttributedString(body)
         guard let layout = text.layoutManager, let container = text.textContainer else { return }
@@ -127,6 +151,8 @@ final class ReplyCard: FloatingPanel {
         let height = min(limit, max(48, top + needed + bottom))
         let size = NSSize(width: width, height: height)
         if frame.size != size { setContentSize(size) }
+        resumeButton.isHidden = !interrupted
+        resumeButton.frame = NSRect(x: pad - 5, y: 7, width: min(width - 2 * pad, 130), height: 32)
         for item in [icon, heading, expandButton, copyButton] as [NSView] { item.isHidden = !header }
         heading.stringValue = kind == .sources ? "Проверка источников" : "Codex Vision"
         icon.frame = NSRect(x: pad, y: height - 31, width: 18, height: 18)

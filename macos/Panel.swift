@@ -81,6 +81,8 @@ private final class InputStrip: NSButton {
 }
 
 private final class Waveform: NSView {
+    var onMute: () -> Void = {}
+    override func mouseDown(with event: NSEvent) { onMute() }
     private var levels = [CGFloat](repeating: 0, count: 7)
     func add(_ value: CGFloat) {
         levels.removeFirst()
@@ -121,6 +123,9 @@ final class VisionPanel: FloatingPanel, NSTextFieldDelegate {
     }
     // Keep replies and captions in place when only the input changes size.
     private var anchorFrame: NSRect { folded ? inputFrame : frame }
+    var replyTheme = ReplyTheme() {
+        didSet { feedback?.theme = replyTheme; placeFeedback() }
+    }
     private(set) var feedback: ReplyCard?
     private var dismissedAnswer: String?
     private(set) var captionCard: CaptionCard?
@@ -216,6 +221,10 @@ final class VisionPanel: FloatingPanel, NSTextFieldDelegate {
         transcript.lineBreakMode = .byTruncatingHead
         transcript.maximumNumberOfLines = 1
         wave.frame = menuButton.frame
+        wave.toolTip = "Выключить микрофон"
+        wave.onMute = { [weak self] in
+            if self?.listening == true { self?.onVoice() }
+        }
         completion.image = symbol("checkmark.circle.fill", 16)
         completion.contentTintColor = .systemGreen
         completion.setAccessibilityLabel("Готово")
@@ -576,6 +585,7 @@ final class VisionPanel: FloatingPanel, NSTextFieldDelegate {
         guard isVisible else { return }
         if feedback == nil {
             let card = ReplyCard()
+            card.theme = replyTheme
             card.onClose = { [weak self] in
                 guard let self = self, let content = self.feedback?.kind else { return }
                 self.clearMessage()

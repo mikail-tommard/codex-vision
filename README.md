@@ -8,7 +8,7 @@
 
 [![CI](https://github.com/mikail-tommard/codex-vision/actions/workflows/ci.yml/badge.svg)](https://github.com/mikail-tommard/codex-vision/actions/workflows/ci.yml)
 [![Go](https://img.shields.io/badge/Go-1.26.5%2B-00ADD8?logo=go&logoColor=white)](go.mod)
-[![Live](https://img.shields.io/badge/macOS_Live-1.5.5-2478e5)](docs/live.md)
+[![Live](https://img.shields.io/badge/macOS_Live-1.6.0-2478e5)](docs/live.md)
 [![MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 [Панель для Mac](#панель-live-для-macos) · [Подключить MCP](#mcp-сервер) · [Платформы](#платформы) · [Управление](#как-разрешить-управление) · [Приватность](#остановка-и-приватность)
@@ -39,6 +39,8 @@ cd codex-vision
 ./scripts/build-live.sh --offline-speech
 open "bin/Codex Vision.app"
 ```
+
+В [«Персонализации»](docs/live.md#персонализация) можно назначить сочетание клавиш, сохранить предпочтения для Codex и выбрать цвета ответов. Раздел «Лимиты Codex» показывает расход, если CLI возвращает эти данные.
 
 **При повторном запуске достаточно второй команды.** Оставьте приложение в `bin`. В Finder его можно открыть двойным щелчком.
 

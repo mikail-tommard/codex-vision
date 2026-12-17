@@ -23,12 +23,16 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     private let panel = VisionPanel()
     private let settings = UserDefaults.standard
     private var tray: NSStatusItem!
+    private var usage = [UsageWindow]()
+    private var permissionCheck: Timer?
+    private var preferences: String { settings.string(forKey: "personalInstructions") ?? "" }
     private var answer = ""
     private var itemID = ""
     private var connected = false
     private var cancelling = false
     private var holding = false
     private var manual = false
+    private var takeoverApp: NSRunningApplication?
     private var recap: Timer?
     private var safetyStop: Timer?
     private var previewTimer: Timer?
@@ -170,7 +174,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         shortcuts.stop = { [weak self] in
             if self?.panel.isVisible == true { self?.stop() }
         }
-        shortcuts.takeover = { [weak self] in self?.stop(manual: true) }
+        shortcuts.takeover = { [weak self] in
+            self?.takeoverApp = NSWorkspace.shared.frontmostApplication
+            self?.stop(manual: true)
+        }
+        panel.replyTheme = ReplyTheme(settings: settings)
+        let saved = settings.string(forKey: "panelShortcut").flatMap(PanelShortcut.init(stored:))
+        let registered = shortcuts.configure(saved)
         shortcuts.install()
         session.receive = { [weak self] event in self?.handle(event) }
         let workspace = NSWorkspace.shared.notificationCenter
@@ -181,7 +191,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         workspace.addObserver(self, selector: #selector(appChanged),
                               name: NSWorkspace.didActivateApplicationNotification, object: nil)
         panel.show()
-        if !settings.bool(forKey: "introducedWindows") {
+        if !registered {
+            warning("Сочетание занято. Для вызова панели используйте Fn или выберите другое сочетание в меню.")
+        } else if !settings.bool(forKey: "introducedWindows") {
             panel.display("Наведите курсор на синюю полоску или нажмите Fn, чтобы открыть поле ввода. Дважды нажмите Esc для остановки.\n\nСейчас включены подсказки. По запросу Codex может получить снимок активного окна. В меню слева можно выбрать другое окно или весь рабочий стол.")
             settings.set(true, forKey: "introducedWindows")
         }
@@ -243,6 +255,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
 
     private func hide() {
         reposition?.invalidate()
+        permissionCheck?.invalidate()
         stop()
         session.close()
         connected = false
@@ -270,7 +283,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         // Prepare routing even with LIVE running or while correcting a task.
         // This does not start a turn, capture an image or change any settings.
         draftIntent = CommandIntent(phrase, listening: panel.playback == .listening)
-        guard scope.isEmpty, !panel.busy else { return }
+        guard (scope.isEmpty || scope == "desktop"), !panel.busy else { return }
         let id = previewID
         previewTimer = Timer.scheduledTimer(withTimeInterval: 0.10, repeats: false) { [weak self] _ in
             guard let self = self, self.previewID == id, self.voice.listening,
@@ -301,12 +314,18 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         panel.status = "Уточните команду…"
     }
 
-    private func submit(_ text: String, routed: Bool = false) {
+    private func submit(_ text: String, routed: Bool = false, resume: Bool = false) {
+        permissionCheck?.invalidate()
         let draft = draftIntent
         cancelPreview()
         guard !cancelling else { warning("Остановка ещё выполняется. Дождитесь её завершения."); return }
         guard text.utf8.count <= 32768 else { warning("Слишком длинная команда. Сократите текст."); return }
         if Voice.isStop(text) { stop(); return }
+        if let change = ReplyTheme.Change.parse(text) {
+            if holding { stop(manual: true) }
+            setTheme(change)
+            return
+        }
         if panel.live == .starting || panel.playback == .starting {
             waitingForLive = text
             return
@@ -347,6 +366,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             default: break
             }
         }
+        if ["убери последний рисунок", "удали последнюю метку", "remove last drawing"].contains(
+            text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))) {
+            if holding { stop(manual: true) }
+            else { overlay.remove(at: overlay.marks.count - 1) }
+            return
+        }
         if ["убери рисунок", "очисти рисунки", "убери подсказки", "убери метки", "очисти подсказки", "clear hints", "clear annotations"].contains(
             text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))) {
             overlay.clear()
@@ -354,10 +379,18 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             if holding { stop() }
             return
         }
+        guard panel.busy || confirmUsage() else {
+            if resume { return }
+            panel.field.stringValue = text
+            panel.focusInput()
+            return
+        }
         guard session.start(guide: guide) else { return }
         answer = ""
         itemID = ""
         customMessage = nil
+        takeoverApp = nil
+        manual = false
         recap?.invalidate()
         panel.clearMessage()
         overlay.clear()
@@ -368,7 +401,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         shortcuts.watching = !guide
         session.submit(text, speed: speed, feed: feed, quick: quick, model: model, priority: priority,
                        scope: scope, live: panel.live == .running, audio: computerAudio.current,
-                       panel: captionState)
+                       panel: captionState, preferences: preferences, resume: resume)
     }
 
     private func stop(manual: Bool = false) {
@@ -395,7 +428,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             self.finishTask()
             self.panel.display("Соединение закрыто. Действия остановлены.")
         }
-        session.stop(keepLive: manual && panel.live == .running)
+        session.stop(keepLive: manual && panel.live == .running, takeover: manual && takeoverApp != nil)
     }
 
     private func finishTask() {
@@ -437,9 +470,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             handleWindows(e.windows ?? [])
         case "preview":
             guard e.preview_id == previewID, quick, voice.listening, !panel.busy else { return }
-            overlay.show(e.marks ?? [])
+            overlay.show(e.marks ?? [], dismissible: false)
             visiblePreview = true
+        case "usage":
+            usage = e.windows_usage ?? []
         case "local_ready":
+            usage = []
             shortcuts.approving = e.confirm ?? true
         case "offline":
             connected = false
@@ -447,6 +483,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             models.removeAll()
         case "ready":
             connected = true
+            session.readUsage()
             offline = nil
             models = e.models ?? [:]
             if models[model] == nil {
@@ -494,7 +531,22 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             }
         case "stopped":
             finishTask()
-            panel.display(customMessage ?? (manual ? "Управление у вас. Я остановился." : "Остановлено."))
+            if manual, e.can_resume == true, customMessage == nil, !guide, let app = takeoverApp {
+                panel.display("Управление у вас. Перед продолжением я проверю текущее окно.", kind: .interrupted)
+                panel.feedback?.onResume = { [weak self] in
+                    guard let self = self, !self.panel.busy, !self.guide, self.connected,
+                          self.panel.feedback?.kind == .interrupted else { return }
+                    guard !app.isTerminated, NSWorkspace.shared.frontmostApplication == app else {
+                        self.warning("Активное приложение сменилось. Вернитесь в нужное окно и уточните задачу.")
+                        return
+                    }
+                    guard self.panel.field.stringValue.isEmpty else { self.panel.focusInput(); return }
+                    self.submit("Продолжи прерванную задачу. Сначала заново проверь текущее окно. Сохрани ручные изменения. Не повторяй выполненные или неподтверждённые действия. При сомнениях спроси. Это не подтверждение действий.", resume: true)
+                }
+            } else {
+                panel.display(customMessage ?? (manual ? "Управление у вас. Я остановился." : "Остановлено."))
+            }
+            takeoverApp = nil
             manual = false
         case "warning":
             if listing != nil { listing = nil; questionAfterPick = nil; panel.status = "" }
@@ -988,6 +1040,32 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             item(text, "-", enabled: false)
         }
         item("Codex Vision     \(shortcuts.label)", "show")
+        let personal = submenu("Персонализация")
+        item("Персональные инструкции…", "preferences", checked: !preferences.isEmpty,
+             enabled: !panel.busy && listing == nil && panel.live == .off, in: personal)
+        if panel.live != .off { item("Для изменения инструкций остановите LIVE", "-", enabled: false, in: personal) }
+        item("Вызов панели…    \(shortcuts.label)", "hotkey", enabled: !panel.busy, in: personal)
+        personal.addItem(.separator())
+        for (title, values) in [("Фон ответов", ReplyTheme.Paper.allCases.map { ($0.title, "paper-" + $0.rawValue, $0 == panel.replyTheme.paper) }),
+                                ("Текст ответов", ReplyTheme.Ink.allCases.map { ($0.title, "ink-" + $0.rawValue, $0 == panel.replyTheme.ink) })] {
+            let row = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let colors = NSMenu()
+            colors.autoenablesItems = false
+            for (name, id, selected) in values { item(name, id, checked: selected, in: colors) }
+            row.submenu = colors
+            personal.addItem(row)
+        }
+        item("Сбросить цвета", "resetColors", in: personal)
+        let limits = submenu("Лимиты Codex")
+        let available = connected ? usage.filter { $0.valid(at: Date()) } : []
+        if available.isEmpty { item(connected ? "Нет данных от Codex" : "Нет подключения", "-", enabled: false, in: limits) }
+        for window in available {
+            item(window.title, "-", enabled: false, in: limits)
+            if let reset = window.resetText { item(reset, "-", enabled: false, in: limits) }
+        }
+        limits.addItem(.separator())
+        item("Обновить", "readUsage", enabled: connected, in: limits)
+        item("Спрашивать при 50% и 100%", "confirmUsage", checked: settings.bool(forKey: "confirmUsage"), in: limits)
         if panel.busy { item("Уточнить текстом", "edit") }
         item(voice.requested ? "Выключить микрофон    ⌘D" : "Говорить    ⌘D", "mic")
         if panel.busy || voice.requested { item("Остановить    Esc Esc", "stop") }
@@ -1074,13 +1152,58 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         }
         menu.addItem(.separator())
         item("Доступ к экрану и управлению…", "permissions", enabled: !panel.busy)
-        if !CGPreflightListenEventAccess() && !AXIsProcessTrusted() {
+        if !CGPreflightScreenCaptureAccess() || !AXIsProcessTrusted() {
+            item("Показать эту сборку в Finder", "revealApp", enabled: !panel.busy)
+        }
+        if shortcuts.shortcut == nil && !CGPreflightListenEventAccess() && !AXIsProcessTrusted() {
             item("Разрешить вызов по Fn…", "fn", enabled: !panel.busy)
         }
+        if !overlay.marks.isEmpty { item("Убрать последний рисунок", "removeHint") }
         item("Очистить подсказки", "clear")
         item("Новый диалог", "reset", enabled: !panel.busy)
         item("Скрыть панель", "hide")
         item("Завершить Codex Vision", "quit")
+    }
+
+    private func setTheme(_ change: ReplyTheme.Change) {
+        panel.replyTheme.apply(change)
+        settings.set(panel.replyTheme.paper.rawValue, forKey: "replyPaper")
+        settings.set(panel.replyTheme.ink.rawValue, forKey: "replyInk")
+        if panel.isVisible && !panel.busy && panel.feedback == nil {
+            panel.display("Так будет выглядеть ответ. **Выделение** и `код` сохраняются.", kind: .answer("sample"))
+        }
+    }
+
+    private func confirmUsage() -> Bool {
+        guard connected, settings.bool(forKey: "confirmUsage") else { return true }
+        let warnings = usage.compactMap { $0.warning(at: Date(), settings: settings) }
+        guard !warnings.isEmpty else { return true }
+        voice.stop()
+        let lines = warnings.map { $0.title }.joined(separator: "\n")
+        guard approve("Продолжить работу?", lines + "\n\nЗапросы к модели расходуют лимит. При его исчерпании могут использоваться кредиты.", action: "Продолжить") else { return false }
+        for warning in warnings { settings.set(warning.stamp, forKey: warning.key) }
+        return true
+    }
+
+    private func watchPermissions() {
+        permissionCheck?.invalidate()
+        let initial = AccessState.current
+        var last = initial
+        var message = initial.message(guide: guide)
+        panel.display(message)
+        guard !initial.complete else { return }
+        let deadline = Date().addingTimeInterval(90)
+        permissionCheck = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
+            guard let self = self, Date() < deadline, !self.panel.busy,
+                  self.panel.feedback?.showing(message) == true else { timer.invalidate(); return }
+            let state = AccessState.current
+            if state != last {
+                last = state
+                message = state.message(guide: self.guide)
+                self.panel.display(message)
+            }
+            if state.complete { timer.invalidate() }
+        }
     }
 
     private func approve(_ title: String, _ body: String, action: String) -> Bool {
@@ -1108,7 +1231,34 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             setCaptions(CaptionRequest(.translate(pair)))
             return
         }
+        if id.hasPrefix("paper-"), let value = ReplyTheme.Paper(rawValue: String(id.dropFirst(6))) {
+            setTheme(.paper(value))
+            return
+        }
+        if id.hasPrefix("ink-"), let value = ReplyTheme.Ink(rawValue: String(id.dropFirst(4))) {
+            setTheme(.ink(value))
+            return
+        }
         switch id {
+        case "resetColors": setTheme(.reset)
+        case "readUsage": session.readUsage()
+        case "confirmUsage": settings.set(!settings.bool(forKey: "confirmUsage"), forKey: "confirmUsage")
+        case "hotkey":
+            guard !panel.busy else { return }
+            voice.stop()
+            LivePreferences.changeShortcut(shortcuts, settings: settings)
+        case "preferences":
+            guard !panel.busy, panel.live == .off, listing == nil else { return }
+            voice.stop()
+            guard let value = LivePreferences.edit(preferences), value != preferences else { return }
+            if value.isEmpty { settings.removeObject(forKey: "personalInstructions") }
+            else { settings.set(value, forKey: "personalInstructions") }
+            session.close()
+            connected = false
+            panel.clearMessage()
+            if panel.isVisible { session.start(guide: guide) }
+        case "revealApp":
+            NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
         case "live": if panel.live == .off { enableLive() } else { endLive() }
         case "playback": if panel.playback == .off { enablePlayback() } else { stopPlayback() }
         case "notes": handleMedia(notes.recording ? .finishNotes : .startNotes)
@@ -1143,6 +1293,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             toggleVoice()
         case "stop": stop()
         case "quit": NSApp.terminate(nil)
+        case "removeHint": overlay.remove(at: overlay.marks.count - 1)
         case "clear": overlay.clear(); panel.clearMessage()
         case "fn":
             let allowed = CGRequestListenEventAccess()
@@ -1157,13 +1308,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                 _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
             }
             panel.show()
-            let screen = CGPreflightScreenCaptureAccess()
-            let ax = AXIsProcessTrusted()
-            let status = "Доступ приложения к экрану — \(screen ? "есть" : "не выдан"). Универсальный доступ — \(ax ? "есть" : "не выдан")."
-            let next = screen && ax
-                ? (guide ? "Для кликов выберите «Управлять Mac…» в меню слева." : "Включено управление Mac.")
-                : "После выдачи прав перезапустите панель. Если доступ уже включён, удалите Codex Vision из нужного списка и добавьте текущую сборку снова."
-            panel.display(status + " Доступ к микрофону — " + Voice.microphoneAccess + ".\n\n" + next)
+            watchPermissions()
         case "guide", "assist", "reset":
             if (id == "guide" && guide) || (id == "assist" && !guide) { return }
             if id == "assist" && guide {

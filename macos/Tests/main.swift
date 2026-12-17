@@ -255,8 +255,82 @@ _ = fn.changed(isFn: true, down: true, otherModifiers: false, time: 4)
 expect(!fn.changed(isFn: true, down: false, otherModifiers: false, time: 5), "long Fn")
 expect(displayOrigin(NSRect(x: -1600, y: 900, width: 1600, height: 900), primaryTop: 900)
     == NSPoint(x: -1600, y: -900), "screen coordinates")
+func testPreferences() throws {
+    let store = UserDefaults(suiteName: "local.codexvision.tests." + UUID().uuidString)!
+    let stamp = Date(timeIntervalSince1970: 100)
+    let usage = try JSONDecoder().decode(Event.self, from: Data(#"{"type":"usage","windows_usage":[{"usedPercent":54,"windowDurationMins":300,"resetsAt":200}]}"#.utf8))
+    guard let window = usage.windows_usage?.first, let prompt = window.warning(at: stamp, settings: store) else {
+        fatalError("missing usage")
+    }
+    expect(window.title.contains("54%") && window.title.contains("5 ч"), "usage labels")
+    expect(!window.valid(at: Date(timeIntervalSince1970: 200)), "old usage window still visible")
+    store.register(defaults: [prompt.key:prompt.stamp])
+    expect(window.warning(at: stamp, settings: store) == nil, "repeated warning")
+    expect(UsageWindow(usedPercent: 100, windowDurationMins: 300, resetsAt: 200).warning(at: stamp, settings: store) != nil,
+           "lost limit warning")
+    expect(UsageWindow(usedPercent: 57, windowDurationMins: 300, resetsAt: 300).warning(at: stamp, settings: store) != nil,
+           "threshold did not reset")
+    expect(UsageWindow(usedPercent: 45, windowDurationMins: 300, resetsAt: 200).warning(at: stamp, settings: store) == nil,
+           "early warning")
+    expect(ReplyTheme.Change.parse("Сделай фон ответа чёрным!") == .paper(.black), "spoken dark reply")
+    expect(ReplyTheme.Change.parse("Сделай текст ответа жёлтым") == .ink(.yellow), "spoken ink")
+    expect(ReplyTheme.Change.parse("Set reply text to green") == .ink(.green), "English ink")
+    for question in ["Как сделать фон ответа чёрным?", "не делай текст ответа белым", "Сделай фон ответа синим и скопируй", "сделай фон в документе чёрным"] {
+        expect(ReplyTheme.Change.parse(question) == nil, "stole other request")
+    }
+    var colors = ReplyTheme()
+    colors.apply(.ink(.yellow))
+    expect(colors.paper.dark, "yellow on white")
+    colors.apply(.paper(.cream))
+    expect(colors.ink == .auto, "unreadable light ink")
+    colors.apply(.paper(.black))
+    colors.apply(.ink(.black))
+    expect(!colors.paper.dark, "black on black")
+    colors.apply(.reset)
+    expect(colors == ReplyTheme(), "theme reset")
+    for (_, flags) in PanelShortcut.modifiers {
+        for (_, code) in PanelShortcut.keys {
+            let key = PanelShortcut(flags: flags, code: UInt32(code))!
+            expect(!key.label.isEmpty && PanelShortcut(stored: key.stored) == key, "shortcut round trip")
+        }
+    }
+    expect(PanelShortcut(stored: "0/0") == nil && PanelShortcut(stored: "234/") == nil, "invalid shortcut")
+    expect(AccessState(screen: true, control: true, microphone: "нет").complete, "optional microphone")
+}
+try testPreferences()
+
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
+// Optional native test uses the app's own dialogs and briefly registers
+// a free chord. No keyboard events are posted to the system.
+if ProcessInfo.processInfo.environment["CODEX_VISION_TEST_PREFERENCES"] == "1" {
+    func duringModal(_ body: @escaping (NSWindow) -> Void) {
+        let timer = Timer(timeInterval: 0.3, repeats: false) { _ in
+            guard let window = NSApplication.shared.modalWindow else { fatalError("missing settings dialog") }
+            body(window)
+        }
+        RunLoop.current.add(timer, forMode: .modalPanel)
+    }
+    duringModal { dialog in
+        expect(dialog.sharingType == .none, "instructions exposed")
+        guard let text = dialog.firstResponder as? NSTextView else { fatalError("editor lacks focus") }
+        text.string = "  Предпочитай Mail.\nОтвечай кратко.  "
+        render(dialog.contentView!, "instructions")
+        NSApp.stopModal(withCode: .alertFirstButtonReturn)
+    }
+    expect(LivePreferences.edit("") == "Предпочитай Mail.\nОтвечай кратко.", "instructions edit")
+    let keys = Shortcuts()
+    let store = UserDefaults(suiteName: "local.codexvision.tests." + UUID().uuidString)!
+    duringModal { dialog in
+        render(dialog.contentView!, "shortcut")
+        NSApp.stopModal(withCode: .alertSecondButtonReturn)
+    }
+    LivePreferences.changeShortcut(keys, settings: store)
+    expect(keys.label == "Fn" && store.string(forKey: "panelShortcut") == nil, "cancel changed shortcut")
+    let freeKey = PanelShortcut(flags: PanelShortcut.modifiers.last!.1, code: UInt32(PanelShortcut.keys.last!.1))!
+    expect(keys.configure(freeKey) && keys.label == freeKey.label, "register native shortcut")
+    expect(keys.configure(nil) && keys.label == "Fn", "release shortcut")
+}
 let panel = VisionPanel()
 var command = ""
 var stopped = false
@@ -440,6 +514,13 @@ func testFormattedReply() {
     expect(reply.sharingType == .none && reply.text.isSelectable && !reply.text.isEditable, "reply is not a private reader")
     expect(reply.scroll.documentVisibleRect.height >= reply.text.bounds.height - 1, "small table needs scrolling")
     render(reply.contentView!, "formatted-answer")
+    panel.replyTheme.apply(.paper(.blue))
+    panel.replyTheme.apply(.ink(.yellow))
+    expect((attribute(text, .foregroundColor, "Обе") as? NSColor) == panel.replyTheme.text,
+           "theme did not recolor the visible answer")
+    expect(attribute(text, .link, field) != nil, "theme broke the link")
+    render(reply.contentView!, "night-answer")
+    panel.replyTheme.apply(.reset)
     reply.fit(in: NSSize(width: 336, height: 640))
     expect(reply.frame.width == 336 && text.string.components(separatedBy: "Статус").count == 3,
            "narrow table should repeat headings")
@@ -495,6 +576,18 @@ func testFormattedReply() {
     expect(!reply.isVisible, "closing reply failed")
 }
 testFormattedReply()
+panel.display("Управление у вас. Перед продолжением я проверю текущее окно.", kind: .interrupted)
+if let card = panel.feedback {
+    var resumed = 0
+    card.onResume = { resumed += 1 }
+    expect(!card.resumeButton.isHidden && card.resumeButton.frame.maxY < card.scroll.frame.minY, "resume button missing")
+    render(card.contentView!, "resume")
+    card.resumeButton.performClick(nil)
+    expect(resumed == 1, "resume requires explicit click")
+    panel.display("Остановлено.")
+    expect(card.resumeButton.isHidden && card.onResume == nil, "old continuation survived")
+} else { fatalError("missing handover") }
+panel.clearMessage()
 panel.orderOut(nil)
 
 func testHoverInput() {
@@ -586,6 +679,26 @@ hints.hints = [arrow, Hint(kind: "stroke", x: 60, y: 150, color: "mint", points:
 hintWindow.contentView = hints
 expect(hintWindow.ignoresMouseEvents && !hintWindow.canBecomeKey, "click through")
 render(hints, "hints")
+expect(arrow.containsPointer(NSPoint(x: 490, y: 162)) && !arrow.containsPointer(NSPoint(x: 390, y: 168)), "diagonal hit area")
+let edge = Hint(kind: "box", x: -1440, y: -300, width: 120, height: 80)
+let leftDisplay = NSRect(x: -1440, y: 300, width: 1440, height: 900)
+expect(leftDisplay.contains(edge.closeFrame(in: leftDisplay, top: 900)), "close button off display")
+let overlay = Overlay()
+overlay.show([arrow, hints.hints[1]])
+if let screen = NSScreen.screens.first {
+    overlay.updateHover(at: NSPoint(x: 490, y: screen.frame.maxY - 162))
+    let dismiss = app.windows.first { ($0.contentView as? NSButton)?.toolTip == "Убрать этот рисунок" && $0.isVisible }
+    expect(dismiss != nil && dismiss?.canBecomeKey == false && dismiss?.frame.width == 22, "hover close control")
+    (dismiss?.contentView as? NSButton)?.performClick(nil)
+}
+expect(overlay.marks.count == 1 && overlay.marks[0].kind == "stroke", "removed a different drawing")
+overlay.remove(at: 0)
+expect(overlay.marks.isEmpty, "last drawing remains")
+let pointer = ActionPointer(frame: NSRect(x: 0, y: 0, width: 48, height: 48))
+let pointerPanel = FloatingPanel(size: pointer.frame.size, passive: true)
+pointerPanel.contentView = pointer
+expect(pointerPanel.ignoresMouseEvents && !pointerPanel.canBecomeKey, "overlay stole input")
+render(pointer, "action-pointer")
 final class SampleText: NSView {
     override var isFlipped: Bool { true }
     override func draw(_ dirtyRect: NSRect) {

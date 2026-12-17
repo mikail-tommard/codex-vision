@@ -11,6 +11,14 @@ import (
 
 type shortcut struct{ kind, label string }
 
+func buttonHint(kind string) bool {
+	switch kind {
+	case "hint", "ring", "arrow", "underline":
+		return true
+	}
+	return false
+}
+
 // Keep the grammar deliberately small. A question, negation, compound request
 // or free-form text is never interpreted as an instant pointer/key command.
 func parseShortcut(text string, assist, review bool) shortcut {
@@ -40,17 +48,20 @@ func parseShortcut(text string, assist, review bool) shortcut {
 	for _, p := range []struct{ prefix, kind string }{
 		{"покажи надпись ", "text"}, {"найди надпись ", "text"}, {"find text ", "text"}, {"show text ", "text"},
 		{"покажи папку ", "folder"}, {"где папка ", "folder"},
+		{"покажи стрелкой на кнопку ", "arrow"}, {"укажи стрелкой на кнопку ", "arrow"}, {"draw an arrow to button ", "arrow"},
+		{"подчеркни кнопку ", "underline"}, {"underline button ", "underline"}, {"underline the button ", "underline"},
+		{"обведи кнопку ", "ring"}, {"circle button ", "ring"}, {"circle the button ", "ring"},
 		{"покажи кнопку ", "hint"}, {"где кнопка ", "hint"}, {"show button ", "hint"}, {"show the button ", "hint"},
 		{"наведи курсор на кнопку ", "point"}, {"наведи на кнопку ", "point"}, {"point to button ", "point"},
 		{"нажми кнопку ", "click"}, {"click button ", "click"},
 	} {
-		if !strings.HasPrefix(lower, p.prefix) || (p.kind != "hint" && p.kind != "text" && p.kind != "folder" && !assist) {
+		if !strings.HasPrefix(lower, p.prefix) || (!buttonHint(p.kind) && p.kind != "text" && p.kind != "folder" && !assist) {
 			continue
 		}
 		// Normalized label for lookup only. The actual native label, identity and
 		// document context from the provider are retained for input authorization.
 		label := strings.TrimSpace(strings.TrimPrefix(lower, p.prefix))
-		if p.kind == "hint" || p.kind == "folder" {
+		if buttonHint(p.kind) || p.kind == "folder" {
 			label = strings.TrimSuffix(label, "?")
 		}
 		if len(label) > 1 && strings.HasPrefix(label, "\"") && strings.HasSuffix(label, "\"") {
@@ -92,6 +103,20 @@ func parseShortcut(text string, assist, review bool) shortcut {
 	return shortcut{}
 }
 
+// Only resolve a button or window locally while the user is still talking.
+// No OCR, screenshots, clicks or pointer movement can originate here.
+func speechHint(text string) shortcut {
+	q := parseShortcut(text, true, true)
+	switch q.kind {
+	case "point", "click":
+		return shortcut{"hint", q.label}
+	}
+	if buttonHint(q.kind) || q.kind == "center" {
+		return q
+	}
+	return shortcut{}
+}
+
 func (d *Desktop) quick(ctx context.Context, q shortcut, speed string) toolReply {
 	return d.quickOn(ctx, q, speed, nil)
 }
@@ -102,13 +127,17 @@ func (d *Desktop) quickOn(ctx context.Context, q shortcut, speed string, stream 
 	if q.kind == "text" && stream != nil {
 		r, err = stream.LocateText(ctx, q.label)
 	} else {
-		r, err = d.svc.LiveShortcut(ctx, q.kind, q.label, speed)
+		kind := q.kind
+		if buttonHint(kind) {
+			kind = "hint"
+		}
+		r, err = d.svc.LiveShortcut(ctx, kind, q.label, speed)
 	}
 	if err != nil {
 		if q.kind == "text" {
 			return message(false, "Не нашёл единственное совпадение. Проверьте надпись, доступ к экрану и настройку images.")
 		}
-		if q.kind == "hint" || q.kind == "center" {
+		if buttonHint(q.kind) || q.kind == "center" {
 			return message(false, "Не удалось подтвердить окно или однозначно определить кнопку.")
 		}
 		return message(false, "Действие не подтверждено. Проверьте активное окно и разрешения. Повтора не будет.")
@@ -117,6 +146,16 @@ func (d *Desktop) quickOn(ctx context.Context, q shortcut, speed string, stream 
 	switch q.kind {
 	case "center":
 		out.Marks = []mark{{Kind: "pointer", X: r.X + r.Width/2, Y: r.Y + r.Height/2}}
+	case "underline":
+		y := r.Y + r.Height - 1
+		out.Marks = []mark{{Kind: "stroke", X: r.X, Y: y, Points: [][]int{{r.X + r.Width - 1, y}}}}
+	case "arrow":
+		// Approach from the right so that even a button on the left edge
+		// can be pointed at. Coordinates here are already desktop points.
+		x, y := r.X+r.Width/2, r.Y+r.Height/2
+		out.Marks = []mark{{Kind: "arrow", X: x + min(100, r.Width/2+44), Y: y + 36, Points: [][]int{{x, y}}}}
+	case "ring":
+		out.Marks = []mark{{Kind: "ring", X: r.X, Y: r.Y, Width: r.Width, Height: r.Height}}
 	case "hint", "text":
 		out.Marks = []mark{{Kind: "box", X: r.X, Y: r.Y, Width: r.Width, Height: r.Height}}
 	}

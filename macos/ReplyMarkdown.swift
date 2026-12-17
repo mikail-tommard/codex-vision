@@ -3,7 +3,7 @@ import AppKit
 // Rebuild the attributes we actually display. Markdown never supplies AppKit
 // attachments, executable actions, imported HTML or external resources.
 enum ReplyContent: Equatable {
-    case plain, warning, answer(String), sources
+    case plain, warning, interrupted, answer(String), sources
 
     var hasHeader: Bool {
         switch self {
@@ -13,26 +13,29 @@ enum ReplyContent: Equatable {
     }
 }
 
-enum ReplyMarkdown {
-    static let linkColor = NSColor(srgbRed: 0.045, green: 0.33, blue: 0.78, alpha: 1)
-    private static let secondary = NSColor(srgbRed: 0.25, green: 0.32, blue: 0.42, alpha: 1)
-    private static let line = NSColor(srgbRed: 0.83, green: 0.87, blue: 0.92, alpha: 1)
-    private static let pale = NSColor(srgbRed: 0.92, green: 0.95, blue: 0.99, alpha: 1)
-    private static let monospace = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+struct ReplyMarkdown {
+    let theme: ReplyTheme
+    private var linkColor: NSColor { theme.link }
+    private var secondary: NSColor { theme.secondary }
+    private var line: NSColor { secondary.withAlphaComponent(0.25) }
+    private var pale: NSColor {
+        theme.paper.dark ? NSColor.white.withAlphaComponent(0.075) : NSColor(srgbRed: 0.92, green: 0.95, blue: 0.99, alpha: 1)
+    }
+    private let monospace = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
 
-    static func webLink(_ url: URL) -> Bool {
+    func webLink(_ url: URL) -> Bool {
         guard url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty,
               url.user == nil, url.password == nil, url.absoluteString.utf8.count <= 4096 else { return false }
         return true
     }
 
-    private static func linked(_ url: URL, in text: NSMutableAttributedString, range: NSRange) {
+    private func linked(_ url: URL, in text: NSMutableAttributedString, range: NSRange) {
         guard webLink(url) else { return }
         text.addAttributes([.link: url, .toolTip: url.absoluteString, .foregroundColor: linkColor], range: range)
     }
 
-    private static func inline(_ source: String, font: NSFont, color: NSColor = Paint.ink) -> NSMutableAttributedString {
-        let base: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+    private func inline(_ source: String, font: NSFont, color: NSColor? = nil) -> NSMutableAttributedString {
+        let base: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color ?? theme.text]
         guard source.contains(where: { "*_[`~\\<".contains($0) }),
               let parsed = try? AttributedString(markdown: source,
                   options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)),
@@ -63,7 +66,7 @@ enum ReplyMarkdown {
     }
 
     // Pipes in code spans and escaped pipes belong to the cell.
-    private static func cells(_ line: String) -> [String]? {
+    private func cells(_ line: String) -> [String]? {
         guard line.contains("|") else { return nil }
         var values = [String](), cell = "", escaped = false, inCode = false
         for char in line {
@@ -90,7 +93,7 @@ enum ReplyMarkdown {
         return values
     }
 
-    private static func columns(_ line: String) -> [NSTextAlignment]? {
+    private func columns(_ line: String) -> [NSTextAlignment]? {
         guard let fields = cells(line), !fields.isEmpty else { return nil }
         var result = [NSTextAlignment]()
         for field in fields {
@@ -107,12 +110,12 @@ enum ReplyMarkdown {
 
     // AppKit tables share one text storage with the prose, so text selection,
     // keyboard navigation and links work across paragraphs and cells.
-    private static func appendTable(_ rows: [[String]], align: [NSTextAlignment], width: CGFloat,
+    private func appendTable(_ rows: [[String]], align: [NSTextAlignment], width: CGFloat,
                                     to out: NSMutableAttributedString) {
         let cols = align.count
         let formatted = rows.enumerated().map { row, values in
             values.map { inline($0, font: .systemFont(ofSize: row == 0 ? 13 : 14,
-                        weight: row == 0 ? .semibold : .regular), color: row == 0 ? secondary : Paint.ink) }
+                        weight: row == 0 ? .semibold : .regular), color: row == 0 ? secondary : theme.text) }
         }
         if width < CGFloat(cols) * 114 || (cols == 2 && width < 325) {
             // Narrow displays and wide tables still show each value with its own heading.
@@ -160,7 +163,7 @@ enum ReplyMarkdown {
                 block.setWidth(9, type: .absoluteValueType, for: .padding)
                 block.setWidth(0.65, type: .absoluteValueType, for: .border, edge: .maxY)
                 block.setBorderColor(line)
-                block.backgroundColor = row == 0 ? pale : NSColor.white.withAlphaComponent(0.68)
+                block.backgroundColor = row == 0 ? pale : NSColor.clear
                 block.verticalAlignment = .middleAlignment
                 let style = NSMutableParagraphStyle()
                 style.textBlocks = [block]
@@ -171,7 +174,7 @@ enum ReplyMarkdown {
         }
     }
 
-    private static func paragraph(_ text: NSMutableAttributedString, style: NSParagraphStyle,
+    private func paragraph(_ text: NSMutableAttributedString, style: NSParagraphStyle,
                                   to out: NSMutableAttributedString) {
         text.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 14)]))
         text.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: text.length))
@@ -179,7 +182,7 @@ enum ReplyMarkdown {
     }
 
     // TextKit draws block padding and borders for table blocks on macOS 13.
-    private static func insetBlock() -> NSTextTableBlock {
+    private func insetBlock() -> NSTextTableBlock {
         let table = NSTextTable()
         table.numberOfColumns = 1
         table.layoutAlgorithm = .fixedLayoutAlgorithm
@@ -187,13 +190,13 @@ enum ReplyMarkdown {
         return NSTextTableBlock(table: table, startingRow: 0, rowSpan: 1, startingColumn: 0, columnSpan: 1)
     }
 
-    private static func textLine(_ line: String, gap: CGFloat, afterTable: Bool, to out: NSMutableAttributedString) {
+    private func textLine(_ line: String, gap: CGFloat, afterTable: Bool, to out: NSMutableAttributedString) {
         let style = NSMutableParagraphStyle()
         style.paragraphSpacing = gap
         style.paragraphSpacingBefore = afterTable ? 11 : 0
         style.lineSpacing = 2.5
         var font = NSFont.systemFont(ofSize: 14.5)
-        var color = Paint.ink
+        var color = theme.text
         var body = line
         let hashes = line.prefix(while: { $0 == "#" }).count
         if (1...6).contains(hashes), line.dropFirst(hashes).first == " " {
@@ -205,7 +208,7 @@ enum ReplyMarkdown {
             color = secondary
             let quote = insetBlock()
             quote.setWidth(2, type: .absoluteValueType, for: .border, edge: .minX)
-            quote.setBorderColor(Paint.blue.withAlphaComponent(0.55))
+            quote.setBorderColor(theme.link.withAlphaComponent(0.55))
             quote.setWidth(10, type: .absoluteValueType, for: .padding, edge: .minX)
             style.textBlocks = [quote]
         } else if ["- ", "* ", "+ "].contains(where: line.hasPrefix) {
@@ -221,15 +224,15 @@ enum ReplyMarkdown {
         }
         let styled = inline(body, font: font, color: color)
         if body.hasPrefix("• ") && styled.length > 0 {
-            styled.addAttribute(.foregroundColor, value: Paint.blue, range: NSRange(location: 0, length: 1))
+            styled.addAttribute(.foregroundColor, value: theme.link, range: NSRange(location: 0, length: 1))
         }
         paragraph(styled, style: style, to: out)
     }
 
-    private static func plain(_ message: String, kind: ReplyContent) -> NSAttributedString {
+    private func plain(_ message: String, kind: ReplyContent) -> NSAttributedString {
         let style = NSMutableParagraphStyle()
         style.lineSpacing = 2.5
-        let color = kind == .warning ? NSColor(srgbRed: 0.67, green: 0.11, blue: 0.13, alpha: 1) : Paint.ink
+        let color = kind == .warning ? NSColor(srgbRed: 0.67, green: 0.11, blue: 0.13, alpha: 1) : theme.text
         let text = NSMutableAttributedString(string: message, attributes: [.font: NSFont.systemFont(ofSize: 14),
                                             .foregroundColor: color, .paragraphStyle: style])
         // The isolated verification helper supplies its own checked sources.
@@ -249,7 +252,7 @@ enum ReplyMarkdown {
 
     // While receiving a long URL, display its label immediately and avoid
     // pushing the rest of the answer around with fragments of the address.
-    private static func partial(_ line: String) -> String {
+    private func partial(_ line: String) -> String {
         if let end = line.range(of: "](", options: .backwards),
            !line[end.upperBound...].contains(")"),
            let start = line[..<end.lowerBound].lastIndex(of: "[") {
@@ -259,7 +262,11 @@ enum ReplyMarkdown {
     }
 
     static func render(_ message: String, kind: ReplyContent, width: CGFloat,
-                       streaming: Bool = false) -> NSAttributedString {
+                       streaming: Bool = false, theme: ReplyTheme = ReplyTheme()) -> NSAttributedString {
+        ReplyMarkdown(theme: theme).document(message, kind: kind, width: width, streaming: streaming)
+    }
+
+    private func document(_ message: String, kind: ReplyContent, width: CGFloat, streaming: Bool) -> NSAttributedString {
         guard case .answer = kind, width > 0 else { return plain(message, kind: kind) }
         let lines = message.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         var trimmed = lines.map { $0.trimmingCharacters(in: .whitespaces) }
@@ -282,7 +289,7 @@ enum ReplyMarkdown {
                 block.backgroundColor = pale
                 block.setWidth(10, type: .absoluteValueType, for: .padding)
                 style.textBlocks = [block]
-                paragraph(NSMutableAttributedString(string: code, attributes: [.font: monospace, .foregroundColor: Paint.ink]),
+                paragraph(NSMutableAttributedString(string: code, attributes: [.font: monospace, .foregroundColor: theme.text]),
                           style: style, to: out)
                 afterTable = true
                 continue
