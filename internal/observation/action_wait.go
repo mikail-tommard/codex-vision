@@ -201,7 +201,7 @@ func (m *Manager) deliverSample(ctx context.Context, id string, s sampledState) 
 		}
 		m.dirty = image.Rectangle{}
 		m.pendingFull = false
-	} else if m.latest.Sequence == s.frame.Sequence+1 && m.preview == m.latest &&
+	} else if m.latest.Sequence == s.frame.Sequence+1 && m.actionSequence == m.latest.Sequence &&
 		bytes.Equal(m.baseline.rgb, s.sig.rgb) && bytes.Equal(m.latest.Data, s.frame.Data) &&
 		sameNativeSample(s.source, m.actionSource) {
 		copyFrame.Sequence = m.latest.Sequence
@@ -282,6 +282,7 @@ func (m *Manager) ActAndWait(ctx context.Context, id string, o ActionWaitOptions
 			}
 			if m.waiters == 0 {
 				m.actionSource = nil
+				m.actionSequence = 0
 				m.immediateSample = false
 				m.verifyUntil = time.Time{}
 			}

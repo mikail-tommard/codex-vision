@@ -171,6 +171,7 @@ type Manager struct {
 	interactiveWaiters         int
 	immediateSample            bool
 	actionSource               image.Image // only the current sample during a panel action
+	actionSequence             uint64      // publication still identical to every subsequent raw sample
 	verifyUntil                time.Time
 }
 
@@ -321,6 +322,7 @@ func (m *Manager) Start(ctx context.Context, o Options, sources ...func(context.
 	m.waiters = 0
 	m.interactiveWaiters = 0
 	m.actionSource = nil
+	m.actionSequence = 0
 	m.immediateSample = false
 	m.verifyUntil = time.Time{}
 	generation := m.generation
@@ -577,11 +579,11 @@ func (m *Manager) loop(ctx context.Context, generation uint64, o Options, source
 			frame.Sequence = m.status.Sequence
 			m.sampleSig = sig
 			m.markerSig = markerSignature(sample, sampleOptions)
-			m.preview = frame
-			m.actionSource = nil
+			var sourcePixels image.Image
 			if m.interactiveWaiters > 0 && sampleOptions.Mode == "task" {
-				m.actionSource = sample.Image
+				sourcePixels = sample.Image
 			}
+			m.setPreviewLocked(frame, sourcePixels)
 			m.previewSequence++
 			m.status.PreviewSequence = m.previewSequence
 			// Accelerate only the brief post-input check, never idle capture.
@@ -595,6 +597,22 @@ func (m *Manager) loop(ctx context.Context, generation uint64, o Options, source
 			m.mu.Unlock()
 		}
 	}
+}
+
+// A publication may be followed by several previews while a detail crop
+// encodes. Carry the publication's identity only across pixel-identical
+// samples. Once broken, the chain cannot restart until another publication.
+func (m *Manager) setPreviewLocked(frame *Frame, source image.Image) {
+	switch {
+	case source == nil:
+		m.actionSequence = 0
+	case frame == m.latest:
+		m.actionSequence = frame.Sequence
+	case m.actionSequence != frame.Sequence || m.latest == nil || m.latest.Bounds != frame.Bounds ||
+		!sameNativeSample(m.actionSource, source):
+		m.actionSequence = 0
+	}
+	m.preview, m.actionSource = frame, source
 }
 
 // Two sample periods cover the fastest 100 ms stability check. The timer
@@ -624,6 +642,7 @@ func (m *Manager) finish(generation uint64, state, reason string, err error) {
 	m.dirty = image.Rectangle{}
 	m.preview = nil
 	m.actionSource = nil
+	m.actionSequence = 0
 	m.baseline = fingerprint{}
 	m.persistent = persistence{}
 	m.sampleSig = fingerprint{}

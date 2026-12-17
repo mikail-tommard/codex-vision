@@ -216,7 +216,7 @@ func TestRapidWaitEncodesOnlyDeliveredSamples(t *testing.T) {
 			t.Fatal("intermediate frames were encoded", st)
 		}
 		m.mu.Lock()
-		retained := m.actionSource != nil || m.interactiveWaiters != 0
+		retained := m.actionSource != nil || m.actionSequence != 0 || m.interactiveWaiters != 0
 		m.mu.Unlock()
 		m.Close()
 		if retained {
@@ -241,7 +241,7 @@ func TestNativeFingerprintMatchesGeneric(t *testing.T) {
 }
 
 func TestConcurrentPublicationMatchesOnlyIdenticalActionFrame(t *testing.T) {
-	for _, tc := range []string{"same", "pixel", "intervening"} {
+	for _, tc := range []string{"same", "pixel", "intervening", "same-previews", "changed-preview", "changed-back"} {
 		t.Run(tc, func(t *testing.T) {
 			var value atomic.Uint32
 			var cursor atomic.Int32
@@ -267,11 +267,25 @@ func TestConcurrentPublicationMatchesOnlyIdenticalActionFrame(t *testing.T) {
 			if tc == "intervening" {
 				next.Sequence++
 			}
-			m.preview, m.latest, m.actionSource = &next, &next, published.Image
+			m.latest = &next
+			m.setPreviewLocked(&next, published.Image)
 			m.status.Sequence = next.Sequence
+			// While the detail crop is encoding, the sampler may replace the
+			// preview without publishing another significant sequence.
+			if tc == "same-previews" || tc == "changed-preview" || tc == "changed-back" {
+				for i := 0; i < 2; i++ {
+					preview := next
+					preview.Data = nil
+					raw, _ := get(t.Context())
+					if (tc == "changed-preview" && i == 1) || (tc == "changed-back" && i == 0) {
+						raw.Image.(*image.RGBA).SetRGBA(245, 144, color.RGBA{1, 0, 0, 255})
+					}
+					m.setPreviewLocked(&preview, raw.Image)
+				}
+			}
 			m.mu.Unlock()
 			_, frame, err := m.deliverSample(t.Context(), st.ID, s)
-			if err != nil || (frame.Sequence == next.Sequence) != (tc == "same") {
+			if err != nil || (frame.Sequence == next.Sequence) != (tc == "same" || tc == "same-previews") {
 				t.Fatal("wrong publication acknowledged", tc, err)
 			}
 		})
