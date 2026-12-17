@@ -30,7 +30,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     private var holding = false
     private var manual = false
     private var recap: Timer?
-    private var refresh: Timer?
     private var safetyStop: Timer?
     private var previewTimer: Timer?
     private var draftIntent: CommandIntent?
@@ -348,7 +347,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             default: break
             }
         }
-        if ["убери подсказки", "убери метки", "очисти подсказки", "clear hints", "clear annotations"].contains(
+        if ["убери рисунок", "очисти рисунки", "убери подсказки", "убери метки", "очисти подсказки", "clear hints", "clear annotations"].contains(
             text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))) {
             overlay.clear()
             panel.clearMessage()
@@ -365,7 +364,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         panel.releaseFocus()
         panel.busy = true
         holding = false
-        panel.status = connected ? "Думаю…" : "Подключаюсь…"
+        panel.status = ""
         shortcuts.watching = !guide
         session.submit(text, speed: speed, feed: feed, quick: quick, model: model, priority: priority,
                        scope: scope, live: panel.live == .running, audio: computerAudio.current,
@@ -412,7 +411,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         panel.status = ""
         tray.button?.toolTip = panel.live == .off ? "Codex Vision" :
             (panel.playback == .listening ? "Codex Vision · LIVE · звук" : "Codex Vision · LIVE")
-        refresh?.invalidate()
     }
 
     private func warning(_ text: String) {
@@ -421,7 +419,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     }
 
     private func showAnswer() {
-        refresh?.invalidate()
         guard !answer.isEmpty, !cancelling else { return }
         panel.display(answer, kind: .answer(itemID), streaming: panel.busy)
     }
@@ -457,59 +454,42 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                 priority = false
             }
             shortcuts.approving = e.confirm ?? true
-            if panel.busy && !holding { panel.status = "Думаю…" }
-        case "working":
-            panel.status = connected ? "Думаю…" : "Подключаюсь…"
-        case "steering": panel.status = "Уточняю задачу…"
+        case "working", "steering":
+            if !holding { panel.status = "" }
         case "frame":
             let progress = panel.live == .running ? "Кадр · \(e.count ?? 0)" : "Автокадры · \(e.count ?? 0) из 12"
             tray.button?.toolTip = "Codex Vision · \(progress)"
-            if !holding { panel.status = panel.live == .running ? "Смотрю на экран…" : progress }
         case "tool":
             let name = e.name ?? ""
             let action = ["desktop_act","vision_sequence","mouse_drag","ui_fill_batch","local_point","local_click"].contains(name)
             if action || name == "window_focus" { overlay.clear() }
             overlay.follow(action)
-            panel.status = [
-                "desktop_observe": "Смотрю на экран…", "desktop_act": "Выполняю…",
-                "vision_sequence": "Выполняю серию…",
-                "desktop_overview": "Смотрю на рабочий стол…", "window_snapshot": "Смотрю выбранное окно…",
-                "window_list": "Ищу окно…", "window_focus": "Переключаю окно…",
-                "ui_controls": "Ищу элементы…", "app_launch": "Открываю приложение…",
-                "ui_fill_batch": "Заполняю поля…", "mouse_drag": "Перемещаю…",
-                "vision_mark": "Отмечаю на экране…", "local_text": "Ищу надпись на Mac…"
-            ][name] ?? (name.hasPrefix("local_") ? "На Mac…" : "Выполняю…")
         case "sequence_progress":
             guard panel.busy, !holding, let count = e.count, let total = e.total, count > 0, count <= total else { return }
-            panel.status = "Серия · \(count) из \(total)"
             if count == total { overlay.follow(false) }
         case "tool_end":
             overlay.follow(false)
-            panel.status = holding ? "Уточните команду…" : "Думаю…"
         case "marks": overlay.show(e.marks ?? [])
         case "caption_request":
             guard let id = e.id else { return }
             session.captionResult(id: id, result: handleCaptionRequest(e))
-        case "answer", "delta":
-            if itemID != e.id { answer = ""; itemID = e.id ?? "" }
-            if e.type == "answer" { answer = e.text ?? "" }
-            else if answer.utf8.count < 65536 { answer += e.text ?? "" }
-            if refresh?.isValid != true {
-                refresh = Timer.scheduledTimer(withTimeInterval: 0.07, repeats: false) { [weak self] _ in self?.showAnswer() }
-            }
+        case "answer":
+            itemID = e.id ?? ""
+            answer = (e.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         case "done":
             let wasCancelling = cancelling
             let queued = !cancelling && !holding ? deferredCaptions : nil
             finishTask()
-            if !wasCancelling { showAnswer() }
+            let completed = e.local_ms != nil || answer == "✓"
+            if !wasCancelling && !completed { showAnswer() }
             if let request = queued, panel.isVisible, !voice.dictating {
                 let decision = captionState.decision(request, notes: notes.recording || notes.saving)
                 if decision == .consent || decision == .switching { setCaptions(request) }
             }
-            if let ms = e.local_ms, !wasCancelling {
-                panel.status = "На Mac · \(ms) мс"
+            if completed && !wasCancelling && customMessage == nil {
+                panel.status = "✓"
                 recap = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: false) { [weak self] _ in
-                    if self?.panel.busy == false { self?.panel.status = "" }
+                    if self?.panel.status == "✓" { self?.panel.status = "" }
                 }
             }
         case "stopped":

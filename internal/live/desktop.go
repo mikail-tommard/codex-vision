@@ -141,12 +141,12 @@ func actionTiming(args object, speed string, timeoutMS int) {
 	if _, ok := args["wait_ms"]; !ok {
 		limit := 3500
 		if speed == "rapid" && args["wait_for"] != "response" && args["expect"] == nil && args["ready_when"] == nil {
-			limit = 1500
+			limit = 1100
 		}
 		args["wait_ms"] = min(limit, max(100, timeoutMS-500))
 	}
 	if _, ok := args["settle_ms"]; !ok {
-		args["settle_ms"] = map[string]int{"rapid": 125, "fast": 200, "smooth": 350}[speed]
+		args["settle_ms"] = map[string]int{"rapid": 100, "fast": 200, "smooth": 350}[speed]
 	}
 }
 
@@ -262,32 +262,34 @@ func (d *Desktop) call(ctx context.Context, name string, raw json.RawMessage, sp
 }
 
 type mark struct {
-	Kind   string `json:"kind"`
-	X      int    `json:"x"`
-	Y      int    `json:"y"`
-	Width  int    `json:"width,omitempty"`
-	Height int    `json:"height,omitempty"`
-	Label  string `json:"label,omitempty"`
-	Color  string `json:"color,omitempty"`
+	Points [][]int `json:"points,omitempty"`
+	Kind   string  `json:"kind"`
+	X      int     `json:"x"`
+	Y      int     `json:"y"`
+	Width  int     `json:"width,omitempty"`
+	Height int     `json:"height,omitempty"`
+	Label  string  `json:"label,omitempty"`
+	Color  string  `json:"color,omitempty"`
 }
 
 func markTool() object {
 	coordinate := object{"type": "integer", "minimum": 0, "maximum": 32768}
 	shape := object{"type": "object", "additionalProperties": false, "required": []string{"kind", "x", "y"}, "properties": object{
-		"kind": object{"type": "string", "enum": []string{"pointer", "ring", "box", "note"}},
-		"x":    coordinate, "y": coordinate, "width": coordinate, "height": coordinate,
+		"kind":   object{"type": "string", "enum": []string{"pointer", "ring", "box", "note", "stroke", "arrow"}},
+		"points": object{"type": "array", "minItems": 1, "maxItems": 64, "items": object{"type": "array", "minItems": 2, "maxItems": 2, "items": coordinate}},
+		"x":      coordinate, "y": coordinate, "width": coordinate, "height": coordinate,
 		"label": object{"type": "string", "maxLength": 80},
 		"color": object{"type": "string", "enum": []string{"blue", "mint", "orange", "pink"}},
 	}}
 	return object{"type": "function", "name": "vision_mark",
-		"description": "Draw temporary, click-through hints on the last desktop_observe or desktop_act image. Use its view_id and IMAGE pixels. x,y is pointer tip, note anchor or TOP LEFT of ring/box with width,height. Supply short labels. Empty marks clears hints. Never clicks.",
+		"description": "Draw temporary, click-through hints on the last desktop_observe or desktop_act image. Use its view_id and IMAGE pixels. x,y is pointer tip, note anchor or TOP LEFT of ring/box with width,height. For stroke or arrow start at x,y and supply points as 1..64 subsequent absolute [x,y] pairs. Arrowhead at last point. Repeat start to close a contour. Labels optional. Empty marks clears hints. Never clicks.",
 		"inputSchema": object{"type": "object", "additionalProperties": false, "required": []string{"view_id", "marks"}, "properties": object{
 			"view_id": object{"type": "string"}, "marks": object{"type": "array", "maxItems": 8, "items": shape}}}}
 }
 
 func project(m mark, v mcpserver.LiveView) (mark, error) {
 	bad := errors.New("invalid shape or outside image")
-	if !slices.Contains([]string{"pointer", "ring", "box", "note"}, m.Kind) || !slices.Contains([]string{"", "mint", "blue", "orange", "pink"}, m.Color) || len([]rune(m.Label)) > 80 {
+	if !slices.Contains([]string{"pointer", "ring", "box", "note", "stroke", "arrow"}, m.Kind) || !slices.Contains([]string{"", "mint", "blue", "orange", "pink"}, m.Color) || len([]rune(m.Label)) > 80 {
 		return mark{}, bad
 	}
 	if m.Kind == "ring" || m.Kind == "box" {
@@ -299,6 +301,20 @@ func project(m mark, v mcpserver.LiveView) (mark, error) {
 	}
 	if v.Width <= 0 || v.Height <= 0 || !v.Bounds.Valid() || m.X < 0 || m.Y < 0 || m.X >= v.Width || m.Y >= v.Height || m.Width > v.Width-m.X || m.Height > v.Height-m.Y {
 		return mark{}, bad
+	}
+	drawing := m.Kind == "stroke" || m.Kind == "arrow"
+	if drawing != (len(m.Points) > 0) || len(m.Points) > 64 {
+		return mark{}, bad
+	}
+	if drawing {
+		projected := make([][]int, 0, len(m.Points))
+		for _, pt := range m.Points {
+			if len(pt) != 2 || pt[0] < 0 || pt[0] >= v.Width || pt[1] < 0 || pt[1] >= v.Height {
+				return mark{}, bad
+			}
+			projected = append(projected, []int{v.Bounds.X + pt[0]*v.Bounds.Width/v.Width, v.Bounds.Y + pt[1]*v.Bounds.Height/v.Height})
+		}
+		m.Points = projected
 	}
 	m.X = v.Bounds.X + m.X*v.Bounds.Width/v.Width
 	m.Y = v.Bounds.Y + m.Y*v.Bounds.Height/v.Height
@@ -314,7 +330,7 @@ func (d *Desktop) mark(ctx context.Context, raw json.RawMessage, shot *mcpserver
 		View  string `json:"view_id"`
 		Marks []mark `json:"marks"`
 	}
-	if len(raw) > 8192 || json.Unmarshal(raw, &a) != nil || a.Marks == nil || len(a.Marks) > 8 {
+	if len(raw) > 16384 || json.Unmarshal(raw, &a) != nil || a.Marks == nil || len(a.Marks) > 8 {
 		return message(false, "expected 0..8 marks")
 	}
 	out := message(true, fmt.Sprintf("Showing %d hints", len(a.Marks)))

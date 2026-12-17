@@ -5,6 +5,19 @@ struct Hint: Decodable {
     let x, y: CGFloat
     var width, height: CGFloat?
     var label, color: String?
+    var points: [[CGFloat]]?
+
+    var vertices: [NSPoint] {
+        [NSPoint(x: x, y: y)] + (points ?? []).compactMap {
+            $0.count == 2 ? NSPoint(x: $0[0], y: $0[1]) : nil
+        }
+    }
+
+    var extent: NSRect {
+        vertices.reduce(NSRect(x: x, y: y, width: width ?? 1, height: height ?? 1)) {
+            $0.union(NSRect(origin: $1, size: NSSize(width: 1, height: 1)))
+        }
+    }
 }
 
 struct PanelWindow: Decodable {

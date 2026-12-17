@@ -801,10 +801,8 @@ func interact(ctx context.Context, l *link, thread string, d *Desktop, commands 
 				cleanup()
 				emit(object{"type": state, "text": reason})
 			} else if n.TurnID == active.id && active.stopping.IsZero() && !active.runningSequence() {
-				if p.Method == "item/agentMessage/delta" && n.Delta != "" {
-					emit(object{"type": "delta", "id": n.ItemID, "text": n.Delta})
-				}
-				if p.Method == "item/completed" && n.Item.Type == "agentMessage" && n.Item.Text != "" {
+				// Live displays only completed replies. Deltas may belong to commentary.
+				if p.Method == "item/completed" && n.Item.Type == "agentMessage" && n.Item.Phase != "commentary" && n.Item.Text != "" {
 					emit(object{"type": "answer", "id": n.Item.ID, "text": n.Item.Text})
 				}
 			}

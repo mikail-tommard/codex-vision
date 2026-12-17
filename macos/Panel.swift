@@ -107,6 +107,7 @@ final class VisionPanel: FloatingPanel, NSTextFieldDelegate {
     let audioButton = panelButton("speaker.wave.2.fill", "Перестать слушать компьютер", 14)
     private let wave = Waveform()
     private let transcript = NSTextField(labelWithString: "")
+    private let completion = NSImageView()
     private let activity = NSProgressIndicator()
     private static let inputSize = NSSize(width: 336, height: 46)
     private let inputStrip = InputStrip(frame: .zero)
@@ -215,6 +216,10 @@ final class VisionPanel: FloatingPanel, NSTextFieldDelegate {
         transcript.lineBreakMode = .byTruncatingHead
         transcript.maximumNumberOfLines = 1
         wave.frame = menuButton.frame
+        completion.image = symbol("checkmark.circle.fill", 16)
+        completion.contentTintColor = .systemGreen
+        completion.setAccessibilityLabel("Готово")
+        completion.frame.size = NSSize(width: 16, height: 16)
         activity.style = .spinning
         activity.controlSize = .small
         activity.isDisplayedWhenStopped = false
@@ -230,7 +235,7 @@ final class VisionPanel: FloatingPanel, NSTextFieldDelegate {
             guard let self = self, self.folded, self.isVisible else { return }
             self.revealInput()
         }
-        for v in [menuButton, field, transcript, liveButton, audioButton, speechButton, actionButton, wave, activity, inputStrip] as [NSView] {
+        for v in [menuButton, field, transcript, liveButton, audioButton, speechButton, actionButton, wave, activity, completion, inputStrip] as [NSView] {
             glass.addSubview(v)
         }
         let options: NSTrackingArea.Options = [.activeAlways, .inVisibleRect, .mouseEnteredAndExited]
@@ -296,12 +301,16 @@ final class VisionPanel: FloatingPanel, NSTextFieldDelegate {
             // of the hover target. Dictated text lives in its own overlay.
             let controls = [listening ? speechButton : nil, busy ? actionButton : nil,
                             playback != .off ? audioButton : nil, live != .off ? liveButton : nil].compactMap { $0 }
-            let active = !controls.isEmpty
+            let active = !controls.isEmpty || status == "✓"
             let height: CGFloat = active ? 32 : 16
             let stripWidth: CGFloat = active ? 50 : 64
             var x = stripWidth
             if busy && !listening {
                 activity.setFrameOrigin(NSPoint(x: x, y: 8))
+                x += 20
+            }
+            if status == "✓" {
+                completion.setFrameOrigin(NSPoint(x: x, y: 8))
                 x += 20
             }
             for button in controls {
@@ -420,7 +429,7 @@ final class VisionPanel: FloatingPanel, NSTextFieldDelegate {
         transcript.frame.size.width = width
         let empty = field.stringValue.isEmpty
         let base = scopeTitle.isEmpty ? (guide ? "Что показать на экране?" : "Управлять компьютером") : scopeTitle
-        let placeholder = !status.isEmpty ? status : (sound ? (takingNotes ? "Веду заметки" : "Экран и звук") : base)
+        let placeholder = !status.isEmpty ? status : busy ? "" : (sound ? (takingNotes ? "Веду заметки" : "Экран и звук") : base)
         field.placeholderAttributedString = NSAttributedString(string: placeholder, attributes: [
             .foregroundColor: Paint.ink.withAlphaComponent(0.68), .font: NSFont.systemFont(ofSize: 14.5, weight: .medium)
         ])
@@ -428,6 +437,7 @@ final class VisionPanel: FloatingPanel, NSTextFieldDelegate {
         menuButton.toolTip = scopeTitle.isEmpty ? "Режим и настройки" : "Область обзора · " + scopeTitle
         menuButton.setAccessibilityLabel(menuButton.toolTip)
         menuButton.contentTintColor = Paint.blue
+        completion.isHidden = !folded || status != "✓"
         menuButton.isHidden = folded || busy || (listening && !dictating)
         wave.isHidden = folded || !listening || dictating
         field.isHidden = folded || listening

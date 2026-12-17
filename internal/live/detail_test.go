@@ -88,7 +88,15 @@ func TestLiveDetailMapping(t *testing.T) {
 	}
 	defer st.Close()
 	task := &turn{scope: "desktop", stream: st, prepareInput: true, speed: "rapid"}
-	r := d.initialScreen(ctx, task)
+	// Exercise full-resolution geometry independently of the 450 ms prefetch
+	// budget. Race instrumentation can take longer to encode a 1920x1080 view.
+	// TestRapidLiveStartsWithSeparateActionView covers automatic prefetch.
+	id := d.svc.LiveInputWindow(ctx)
+	if id == "" {
+		t.Fatal("missing foreground window")
+	}
+	foreground := d.call(ctx, "desktop_observe", raw(object{"window_id": id}), task.speed).initialImage()
+	r := d.screenWithForeground(ctx, task.scope, st, nil, foreground)
 	first := r.initialImage()
 	if len(first) != 4 || r.Snapshot.View.Width != 960 || r.Snapshot.View.Bounds.X != -2048 ||
 		decodedFrame(t, first[1]["url"]).Bounds().Dx() != 960 || decodedFrame(t, first[3]["url"]).Bounds().Dx() != 1280 {
@@ -96,7 +104,7 @@ func TestLiveDetailMapping(t *testing.T) {
 	}
 	_, hint, _ := strings.Cut(first[2]["text"].(string), "view_id=")
 	view, _, _ := strings.Cut(hint, " ")
-	request := object{"view_id": view, "steps": duplicateCards(1)[0]["steps"]}
+	request := object{"view_id": view, "steps": duplicateCards(1)[0]["steps"], "wait_ms": 3500}
 	r = d.call(ctx, "desktop_act", raw(request), "rapid")
 	view = editorView(t, r)
 	var result struct {
@@ -114,7 +122,7 @@ func TestLiveDetailMapping(t *testing.T) {
 		t.Fatalf("wrong crop %v %v %v", b, im.Bounds(), result.Frame.FullBounds)
 	}
 	t.Logf("overview 960x450, foreground 1280x720, result %vx%v, origin %v,%v", b.Width, b.Height, b.X, b.Y)
-	request = object{"view_id": view, "steps": []object{{"action": "click", "x": x, "y": y}}}
+	request = object{"view_id": view, "steps": []object{{"action": "click", "x": x, "y": y}}, "wait_ms": 3500}
 	if d.call(ctx, "desktop_act", raw(request), "rapid").Success || e.count.Load() != 1 {
 		t.Fatal("implicit desktop point from detail")
 	}

@@ -13,10 +13,10 @@ func TestRapidWaitKeepsExplicitAndVerifiedActions(t *testing.T) {
 		speed        string
 		wait, settle int
 	}{
-		{object{}, "rapid", 1500, 125},
-		{object{"wait_for": "response"}, "rapid", 3500, 125},
-		{object{"ready_when": object{}}, "rapid", 3500, 125},
-		{object{"expect": object{}}, "rapid", 3500, 125},
+		{object{}, "rapid", 1100, 100},
+		{object{"wait_for": "response"}, "rapid", 3500, 100},
+		{object{"ready_when": object{}}, "rapid", 3500, 100},
+		{object{"expect": object{}}, "rapid", 3500, 100},
 		{object{"wait_ms": 4000, "settle_ms": 500}, "rapid", 4000, 500},
 		{object{}, "fast", 3500, 200},
 		{object{}, "smooth", 3500, 350},

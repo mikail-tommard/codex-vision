@@ -103,6 +103,15 @@ func TestGuideAndAnnotations(t *testing.T) {
 
 func TestProjection(t *testing.T) {
 	v := mcpserver.LiveView{Width: 800, Height: 500, Bounds: platform.Rect{X: -1600, Y: -220, Width: 1600, Height: 1000}}
+	arrow, err := project(mark{Kind: "arrow", X: 1, Y: 2, Points: [][]int{{0, 0}, {799, 499}}}, v)
+	if err != nil || arrow.Points[0][0] != -1600 || arrow.Points[1][0] != -2 || arrow.Points[1][1] != 778 {
+		t.Fatal(arrow, err)
+	}
+	for _, pts := range [][][]int{nil, {{1}}, {{1, 2, 3}}, {{800, 0}}, {{1, -1}}, make([][]int, 65)} {
+		if _, err := project(mark{Kind: "stroke", Points: pts}, v); err == nil {
+			t.Fatal("accepted invalid stroke", pts)
+		}
+	}
 	m, err := project(mark{Kind: "box", X: 40, Y: 100, Width: 100, Height: 20}, v)
 	if err != nil || m.X != -1520 || m.Y != -20 || m.Width != 200 || m.Height != 40 {
 		t.Fatal(m, err)
@@ -213,6 +222,49 @@ func TestLiveProtocolAndInterruption(t *testing.T) {
 	}
 	if d.svc.Observer.Status().State == "running" {
 		t.Fatal("still capturing")
+	}
+}
+
+func TestLiveOnlyDeliversFinalReply(t *testing.T) {
+	d, _ := testDesktop(t, false)
+	ctx, cancel := context.WithCancel(t.Context())
+	in, out := make(chan packet, 8), make(chan object, 8)
+	ui, commands := make(chan object, 16), make(chan command, 1)
+	exit := make(chan error, 1)
+	go func() {
+		exit <- interact(ctx, &link{ctx: ctx, in: in, out: out}, "thread", d, commands, func(e object) { ui <- e })
+	}()
+	defer func() { cancel(); next(t, exit) }()
+	commands <- command{Type: "submit", Text: "What do you see?"}
+	if next(t, out)["method"] != "turn/start" {
+		t.Fatal("expected turn")
+	}
+	in <- packet{ID: raw(1), Result: raw(object{"turn": object{"id": "one"}})}
+	in <- packet{Method: "item/agentMessage/delta", Params: raw(object{"threadId": "thread", "turnId": "one", "itemId": "draft", "delta": "Looking"})}
+	for _, phase := range []string{"commentary", "final_answer"} {
+		in <- packet{Method: "item/completed", Params: raw(object{
+			"threadId": "thread", "turnId": "one",
+			"item": object{"type": "agentMessage", "id": phase, "phase": phase, "text": phase},
+		})}
+	}
+	in <- packet{Method: "turn/completed", Params: raw(object{"threadId": "thread", "turn": object{"id": "one", "status": "completed"}})}
+	answered := false
+	for {
+		event := next(t, ui)
+		switch event["type"] {
+		case "delta", "error":
+			t.Fatal(event)
+		case "answer":
+			if answered || event["text"] != "final_answer" {
+				t.Fatal(event)
+			}
+			answered = true
+		case "done":
+			if !answered {
+				t.Fatal("lost final reply")
+			}
+			return
+		}
 	}
 }
 

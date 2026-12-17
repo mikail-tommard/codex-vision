@@ -576,7 +576,10 @@ func testHoverInput() {
 testHoverInput()
 let hintWindow = FloatingPanel(size: NSSize(width: 720, height: 200), passive: true)
 let hints = HintsView(frame: NSRect(x: 0, y: 0, width: 720, height: 200))
-hints.hints = [Hint(kind:"box", x: 60, y: 42, width: 110, height: 46, label: "Формат"),
+let arrow = Hint(kind: "arrow", x: 550, y: 170, points: [[430, 155], [380, 110]])
+expect(arrow.extent.contains(NSPoint(x: 380, y: 110)), "arrow extent")
+hints.hints = [arrow, Hint(kind: "stroke", x: 60, y: 150, color: "mint", points: [[95, 143], [130, 179], [190, 140]]),
+               Hint(kind:"box", x: 60, y: 42, width: 110, height: 46, label: "Формат"),
                Hint(kind:"ring", x: 302, y: 43, width: 52, height: 52, label: "Цвет", color: "mint"),
                Hint(kind:"pointer", x: 496, y: 42, label: "Здесь", color: "pink"),
                Hint(kind:"note", x: 650, y: 75, label: "Готово", color: "orange")]

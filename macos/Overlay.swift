@@ -53,6 +53,34 @@ final class HintsView: NSView {
             var rect = NSRect(origin: anchor, size: NSSize(width: hint.width ?? 0, height: hint.height ?? 0))
             let path: NSBezierPath
             switch hint.kind {
+            case "stroke", "arrow":
+                path = NSBezierPath()
+                path.move(to: anchor)
+                var tip = anchor, previous = anchor
+                for point in hint.vertices.dropFirst() {
+                    let next = NSPoint(x: point.x - origin.x, y: point.y - origin.y)
+                    guard next != tip else { continue }
+                    previous = tip
+                    tip = next
+                    path.line(to: tip)
+                }
+                if hint.kind == "arrow", previous != tip {
+                    let angle = atan2(tip.y - previous.y, tip.x - previous.x)
+                    for offset: CGFloat in [-0.52, 0.52] {
+                        path.move(to: tip)
+                        path.line(to: NSPoint(x: tip.x - 13 * cos(angle + offset),
+                                              y: tip.y - 13 * sin(angle + offset)))
+                    }
+                }
+                path.lineCapStyle = .round
+                path.lineJoinStyle = .round
+                NSColor.white.withAlphaComponent(0.94).setStroke()
+                path.lineWidth = 6
+                path.stroke()
+                color.setStroke()
+                path.lineWidth = 3.5
+                path.stroke()
+                rect = path.bounds
             case "ring", "box":
                 guard rect.intersects(bounds) else { continue }
                 rect = rect.insetBy(dx: -4, dy: -4)
@@ -130,7 +158,7 @@ final class Overlay {
             let origin = displayOrigin(screen.frame, primaryTop: main.frame.maxY)
             let frame = NSRect(origin: origin, size: screen.frame.size)
             guard hints.contains(where: {
-                frame.intersects(NSRect(x: $0.x, y: $0.y, width: $0.width ?? 1, height: $0.height ?? 1))
+                frame.intersects($0.extent.insetBy(dx: -16, dy: -16))
             }) else { continue }
             let window = FloatingPanel(size: screen.frame.size, passive: true)
             window.level = .floating
