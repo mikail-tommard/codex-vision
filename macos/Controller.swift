@@ -30,7 +30,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     private var itemID = ""
     private var connected = false
     private var cancelling = false
-    private var holding = false
+    private enum Edit { case typing, speech }
+    private var edit: Edit?
+    private var holding: Bool { edit != nil }
     private var manual = false
     private var takeoverApp: NSRunningApplication?
     private var recap: Timer?
@@ -124,7 +126,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             self?.warning(text)
         }
         voice.onText = { [weak self] phrase in
-            if !phrase.isEmpty { self?.holdForEdit() }
+            // Partial speech can disappear on mute or recognition correction.
+            // Only interrupt early when there is actual Mac input to suspend.
+            if phrase.isEmpty { self?.abandonSpeechEdit() }
+            else if self?.guide == false { self?.holdForEdit(.speech) }
             self?.panel.setTranscript(phrase)
             self?.previewSpeech(phrase)
         }
@@ -161,7 +166,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             self?.panel.setTranscript("")
             if !listening { self?.cancelPreview() }
         }
-        voice.onProblem = { [weak self] in self?.warning($0) }
+        voice.onProblem = { [weak self] text in
+            self?.abandonSpeechEdit(text)
+            self?.warning(text)
+        }
         voice.onStop = { [weak self] in self?.stop() }
         shortcuts.helperPID = { [weak self] in self?.session.pid }
         shortcuts.toggle = { [weak self] in self?.toggle() }
@@ -293,21 +301,34 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     }
 
     private func toggleVoice() {
+        // A microphone click is not a request to edit the text field. Making
+        // the panel key on mute can hide the real target from Accessibility.
+        panel.releaseFocus()
         if voice.requested {
             voice.stop()
-            if !panel.folded { panel.focusInput() }
+            abandonSpeechEdit()
         } else {
-            panel.releaseFocus()
             panel.clearMessage()
             if !session.connected { session.start(guide: guide) }
             voice.start()
         }
     }
 
-    private func holdForEdit() {
-        guard panel.busy, !cancelling, !holding else { return }
+    private func abandonSpeechEdit(_ message: String = "Уточнение не закончено. Я остановился. Проверьте окно и повторите команду.") {
+        // Never resume an interrupted input action on a discarded fragment.
+        guard edit == .speech, !cancelling else { return }
+        customMessage = message
+        stop(manual: true)
+    }
+
+    private func holdForEdit(_ source: Edit = .typing) {
+        guard panel.busy, !cancelling else { return }
+        if holding {
+            if source == .typing { edit = .typing }
+            return
+        }
         invalidateCaptionRequest()
-        holding = true
+        edit = source
         shortcuts.watching = false
         overlay.follow(false)
         session.hold()
@@ -396,7 +417,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         overlay.clear()
         panel.releaseFocus()
         panel.busy = true
-        holding = false
+        edit = nil
         panel.status = ""
         shortcuts.watching = !guide
         session.submit(text, speed: speed, feed: feed, quick: quick, model: model, priority: priority,
@@ -439,7 +460,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         overlay.follow(false)
         safetyStop?.invalidate()
         cancelling = false
-        holding = false
+        edit = nil
         panel.busy = false
         panel.status = ""
         tray.button?.toolTip = panel.live == .off ? "Codex Vision" :
@@ -494,7 +515,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         case "working", "steering":
             if !holding { panel.status = "" }
         case "frame":
-            let progress = panel.live == .running ? "Кадр · \(e.count ?? 0)" : "Автокадры · \(e.count ?? 0) из 12"
+            let progress = panel.live == .running ? "Кадр · \(e.count ?? 0)" :
+                (feed ? "Автокадры · \(e.count ?? 0) из 12" : "Снимок · \(e.count ?? 0)")
             tray.button?.toolTip = "Codex Vision · \(progress)"
         case "tool":
             let name = e.name ?? ""

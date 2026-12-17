@@ -165,7 +165,10 @@ func (d *Desktop) scopeTool(ctx context.Context, name string, raw json.RawMessag
 	switch name {
 	case "desktop_overview":
 		if scope != "desktop" {
-			return message(false, "Full desktop unavailable. Ask the user to select «Весь рабочий стол и окна» in the panel.")
+			if scope == "" {
+				return message(false, "The panel shares the foreground window only. Use its attached image or desktop_observe with {}. Do not retry desktop_overview. Full desktop sharing is only needed for other displays or windows.")
+			}
+			return message(false, "The panel shares a single selected window. Use its attached image or window_snapshot for that same window. Do not retry desktop_overview.")
 		}
 		return d.screenFrom(ctx, scope, stream, nil)
 	case "window_snapshot":

@@ -89,3 +89,56 @@ for literal in ["перейди к фильму", "перейди на филь�
 voice.language = "en-US"
 checkCommand("перейди на фильму", "перейди на фильму")
 print("Russian offline speech fixture passed")
+
+// Exercise the exact restart path without opening an input device. A stale
+// buffer must be skipped before it reaches Vosk, even if a new tap is active.
+func testMicrophoneRestarts() throws {
+    let decoder = MicrophoneDecoder()
+    var previous: SpeechStream?
+    for token in 1...4 {
+        let name = token.isMultiple(of: 2) ? "button" : "center"
+        let source = try AVAudioFile(forReading: samples.appendingPathComponent(name + ".aiff"))
+        let format = source.processingFormat
+        let start = ProcessInfo.processInfo.systemUptime
+        decoder.select(token)
+        if let old = previous {
+            // Invalid PCM would throw if a queued job reached the old decoder.
+            for _ in 0..<32 {
+                if try decoder.process(token - 1, stream: old, pcm: [], level: 1, dictating: false) != nil {
+                    fatalError("accepted stale audio")
+                }
+            }
+        }
+        guard let current = try decoder.stream(token, language: "ru-RU", rate: format.sampleRate,
+                                               rapid: true, contents: contents), current !== previous else {
+            fatalError("missing clean microphone stream")
+        }
+        let ready = ProcessInfo.processInfo.systemUptime
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1024)!
+        var completed = [String]()
+        func feed(_ pcm: [Int16], _ level: CGFloat) throws {
+            if let result = try decoder.process(token, stream: current, pcm: pcm, level: level, dictating: false),
+               result.complete && !result.text.isEmpty { completed.append(result.text) }
+        }
+        while source.framePosition < source.length {
+            try source.read(into: buffer)
+            let count = Int(buffer.frameLength)
+            guard let samples = buffer.floatChannelData?[0], count > 0 else { break }
+            try feed(SpeechStream.samples(samples, count: count), Voice.level(samples, count: count))
+        }
+        for _ in 0...Int(format.sampleRate / 1024) { try feed([Int16](repeating: 0, count: 1024), 0) }
+        let decoded = ProcessInfo.processInfo.systemUptime
+        guard completed.count == 1, name == "button" ? completed[0] == "покажи кнопку поиск" :
+            (completed[0].hasPrefix("покажи центр") && completed[0].hasSuffix("окна")) else {
+            fatalError("unexpected restart result \(completed)")
+        }
+        decoder.select(nil)
+        if try decoder.stream(token, language: "invalid", rate: 0, rapid: true) != nil {
+            fatalError("obsolete setup restarted the decoder")
+        }
+        previous = current
+        print(String(format: "Microphone decoder %d, ready %.1f ms, decode %.1f ms",
+                     token, (ready - start) * 1000, (decoded - ready) * 1000))
+    }
+}
+try testMicrophoneRestarts()

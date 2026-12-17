@@ -3,10 +3,71 @@ package live
 import (
 	"context"
 	"encoding/json"
+	"regexp"
+	"strings"
 	"time"
 
 	"example.com/codex-vision/internal/mcpserver"
 )
+
+// Match the entire request, including common dictated variants. A mention
+// inside a quote, a negation or a longer task cannot trigger a screenshot.
+var visualQuestion = regexp.MustCompile(
+	`^(?:(?:кратко )?(?:опиши|посмотри|скажи|расскажи),? )?` +
+		`что (?:у меня |ты )?(?:сейчас )?(?:видишь |видно |открыто |происходит )?` +
+		`(?:на (?:моем )?экране|в (?:(?:этом|активном|текущем) )?окне)` +
+		`(?:[.?,] ответь (?:кратко|одной фразой|одним предложением))?$`)
+
+func asksToSeeWindow(text string) bool {
+	if len(text) > 400 || strings.ContainsAny(text, "\r\n\t") {
+		return false
+	}
+	words := strings.ToLower(strings.TrimRight(strings.TrimSpace(text), ".?!"))
+	switch words {
+	case "посмотри на экран", "опиши экран", "опиши активное окно", "опиши это окно",
+		"what's on my screen", "what is on my screen", "what do you see on my screen", "look at my screen",
+		"describe my screen", "describe the active window", "what's in this window":
+		return true
+	}
+	return visualQuestion.MatchString(strings.ReplaceAll(words, "ё", "е"))
+}
+
+// Retain only the opaque foreground ID from the last answered screen
+// question. A short follow-up must revalidate it before reading any pixels.
+type recentQuestion struct {
+	window string
+	until  time.Time
+}
+
+func (q recentQuestion) followUp(c command, now time.Time) string {
+	if !c.Quick || c.Feed || c.Live || c.Resume || c.Scope != "" || !now.Before(q.until) {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimRight(strings.TrimSpace(c.Text), ".?!")) {
+	case "а сейчас", "а теперь", "а сейчас что видно", "а теперь что видно", "and now", "what about now":
+		return q.window
+	}
+	return ""
+}
+
+// Only final human messages reach this path. Never infer a screen request
+// from partial speech, the model's output or audio from applications.
+func (t *turn) wantsFrame(images bool) bool {
+	if !images || (t.stream == nil && t.frames >= 12) {
+		return false
+	}
+	if t.resumeWindow != "" || t.scope != "" || t.feed || t.followWindow != "" {
+		return true
+	}
+	if !t.quick {
+		return false
+	}
+	text := t.buffered
+	if text == "" {
+		text = t.pending
+	}
+	return asksToSeeWindow(text)
+}
 
 // Avoid spending a model round trip just to observe an already focused
 // window. The optional view is produced by the same MCP call as an explicit

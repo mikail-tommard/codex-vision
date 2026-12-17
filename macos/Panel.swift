@@ -166,10 +166,12 @@ final class VisionPanel: FloatingPanel, NSTextFieldDelegate {
     var takingNotes = false { didSet { render() } }
     var listening = false {
         didSet {
+            if listening && !oldValue { releaseFocus() }
             render()
             if oldValue != listening { scheduleFold() }
         }
     }
+    override var canBecomeKey: Bool { !listening && super.canBecomeKey }
     var status = "" { didSet { render() } }
     var position = "center"
     var didSnap: (String) -> Void = { _ in }

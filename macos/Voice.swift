@@ -93,6 +93,45 @@ enum SpokenPanelCommands {
 // Speech authorization and audio capture start only on a microphone gesture.
 // The local helper receives text for previews and completed commands. Audio
 // buffers stay in the speech recognizer. Apple service requires separate opt-in.
+// The main thread can invalidate queued audio without waiting for Vosk.
+// Loading and processing run exclusively on the serial decoder queue.
+final class MicrophoneDecoder {
+    private let lock = NSLock()
+    private var current: Int?
+    private var local: (language: String, model: OfflineSpeech)?
+
+    func select(_ token: Int?) {
+        lock.lock()
+        current = token
+        lock.unlock()
+    }
+
+    private func accepts(_ token: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return current == token
+    }
+
+    func stream(_ token: Int, language: String, rate: Double, rapid: Bool,
+                contents: URL = OfflineSpeech.contents) throws -> SpeechStream? {
+        guard accepts(token) else { return nil }
+        if local?.language != language {
+            local = (language, try OfflineSpeech(language: language, contents: contents))
+        }
+        // A quick off/on during model loading can reuse the weights. Always
+        // give a new microphone session its own phrase and silence history.
+        guard accepts(token) else { return nil }
+        return try local?.model.stream(rate: rate, rapid: rapid)
+    }
+
+    func process(_ token: Int, stream: SpeechStream, pcm: [Int16], level: CGFloat,
+                 dictating: Bool) throws -> SpeechStream.Update? {
+        guard accepts(token) else { return nil }
+        return try stream.process(pcm, level: level, segmentLimit: dictating ? 12 : .infinity,
+                                  command: !dictating)
+    }
+}
+
 final class Voice {
     var onText: (String) -> Void = { _ in }
     var onPhrase: (String) -> Void = { _ in }
@@ -114,7 +153,7 @@ final class Voice {
 
     private let engine = AVAudioEngine()
     private let decodeQueue = DispatchQueue(label: "vision.voice.offline", qos: .userInitiated)
-    private var local: (language: String, model: OfflineSpeech)?
+    private let decoder = MicrophoneDecoder()
     private var recognition: SFSpeechRecognitionTask?
     private var audio: SFSpeechAudioBufferRecognitionRequest?
     private var recognizer: SFSpeechRecognizer?
@@ -174,21 +213,29 @@ final class Voice {
         requested = true
         generation += 1
         let token = generation
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+            beginAuthorized(token)
+            return
+        }
         AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
             DispatchQueue.main.async {
                 guard let self = self, self.generation == token else { return }
                 guard granted else { self.fail("Разрешите микрофон для Codex Vision в настройках конфиденциальности macOS."); return }
-                if OfflineSpeech.available(self.language) {
-                    self.startOffline(token)
-                    return
-                }
-                SFSpeechRecognizer.requestAuthorization { [weak self] status in
-                    DispatchQueue.main.async {
-                        guard let self = self, self.generation == token else { return }
-                        guard status == .authorized else { self.fail("Разрешите распознавание речи в настройках конфиденциальности macOS."); return }
-                        self.begin()
-                    }
-                }
+                self.beginAuthorized(token)
+            }
+        }
+    }
+
+    private func beginAuthorized(_ token: Int) {
+        if OfflineSpeech.available(language) {
+            startOffline(token)
+            return
+        }
+        SFSpeechRecognizer.requestAuthorization { [weak self] status in
+            DispatchQueue.main.async {
+                guard let self = self, self.generation == token else { return }
+                guard status == .authorized else { self.fail("Разрешите распознавание речи в настройках конфиденциальности macOS."); return }
+                self.begin()
             }
         }
     }
@@ -201,14 +248,14 @@ final class Voice {
             fail("Выберите микрофон с частотой от 16 кГц в настройках звука.")
             return
         }
-        let selected = language, loaded = local?.language == language ? local?.model : nil, fast = rapid
-        decodeQueue.async { [weak self] in
+        let selected = language, fast = rapid
+        decoder.select(token)
+        decodeQueue.async { [weak self, decoder] in
             do {
-                let model = try loaded ?? OfflineSpeech(language: selected)
-                let stream = try model.stream(rate: format.sampleRate, rapid: fast)
+                guard let stream = try decoder.stream(token, language: selected, rate: format.sampleRate,
+                                                      rapid: fast) else { return }
                 DispatchQueue.main.async {
                     guard let self = self, self.generation == token, self.requested else { return }
-                    self.local = (selected, model)
                     self.startMicrophone(node, format: format, token: token, stream: stream, request: nil)
                 }
             } catch {
@@ -310,10 +357,10 @@ final class Voice {
             queue.async { [weak self] in
                 defer { slots.signal() }
                 do {
-                    let isCommand = self?.splitDictation == false
-                    guard let update = try stream.process(pcm, level: level, segmentLimit: isCommand ? .infinity : 12,
-                                                          command: isCommand) else { return }
-                    DispatchQueue.main.async {
+                    guard let self = self,
+                          let update = try self.decoder.process(token, stream: stream, pcm: pcm, level: level,
+                                                               dictating: self.splitDictation) else { return }
+                    DispatchQueue.main.async { [weak self] in
                         guard let self = self, self.generation == token else { return }
                         if update.complete || self.dictating { self.resetIdle(token) }
                         self.receiveOffline(update)
@@ -362,6 +409,7 @@ final class Voice {
 
     private func endSegment() {
         generation += 1
+        decoder.select(nil)
         idle?.invalidate()
         silence?.invalidate()
         if installed {

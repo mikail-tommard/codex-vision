@@ -665,6 +665,21 @@ func testHoverInput() {
     p.hoverInput = false
     p.foldInput()
     expect(!p.folded && p.frame == full && !p.field.isHidden, "pinning did not restore the full panel")
+    p.focusInput()
+    p.field.stringValue = "Уточнение"
+    for busy in [false, true, false] {
+        p.busy = busy
+        p.listening = true
+        p.focusInput()
+        expect(!p.canBecomeKey && !p.isKeyWindow && p.field.currentEditor() == nil,
+               "listening retained text input focus")
+        p.listening = false
+        expect(!p.isKeyWindow && p.field.currentEditor() == nil && p.field.stringValue == "Уточнение",
+               "muting took focus or lost the draft")
+    }
+    p.focusInput()
+    expect(p.isKeyWindow && p.field.currentEditor() != nil, "explicit editing no longer works after mute")
+    p.releaseFocus()
 }
 testHoverInput()
 let hintWindow = FloatingPanel(size: NSSize(width: 720, height: 200), passive: true)

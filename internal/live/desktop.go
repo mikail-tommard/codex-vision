@@ -78,7 +78,7 @@ func Connect(ctx context.Context, cfg config.Config, d platform.Desktop, log *sl
 		}
 		if t.Name == "desktop_observe" {
 			// Stream lifetime and bounds belong to the host, not the model.
-			t.Description = "See a fresh image of the visible foreground window. Use frame.width and frame.height in IMAGE pixels for annotations and actions. Optional include_controls or include_fields. Pass {} to see the current window."
+			t.Description = "Pass {} for a fresh image of the current foreground window. For a visual question, answer from this single result even if the screen looks unchanged. Use frame.width and frame.height in IMAGE pixels for annotations and actions. Optional include_controls or include_fields."
 			t.InputSchema = object{"type": "object", "additionalProperties": false, "properties": object{
 				"window_id":        object{"type": "string", "description": "Optional expected foreground window ID"},
 				"include_controls": object{"type": "boolean"},
