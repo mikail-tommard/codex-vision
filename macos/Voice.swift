@@ -173,7 +173,7 @@ final class MicrophoneDecoder {
 // Only a complete command from the panel's text or voice input may change
 // the microphone. A pending permission prompt already counts as requested.
 enum MicrophoneCommand {
-    case toggle, enable, disable
+    case toggle, enable, disable, fullStop
 
     static func parse(_ raw: String) -> Self? {
         guard raw.utf8.count <= 120 else { return nil }
@@ -190,6 +190,9 @@ enum MicrophoneCommand {
              "микрофон выключи", "микрофон отключи", "микрофон выкл",
              "microphone off", "turn off the microphone", "turn off microphone", "mute microphone":
             return .disable
+        case "выключи микрофон полностью", "полностью выключи микрофон",
+             "отключи микрофон полностью", "полностью отключи микрофон":
+            return .fullStop
         default: return nil
         }
     }
@@ -198,8 +201,30 @@ enum MicrophoneCommand {
         switch self {
         case .toggle: return !requested
         case .enable: return true
-        case .disable: return false
+        case .disable, .fullStop: return false
         }
+    }
+}
+
+// A local, opt-in mode for a user-started microphone session. While waiting, only a
+// complete, standalone wake phrase or a stop can cross the decoder queue.
+enum VoiceActivation {
+    case disabled, waiting, active
+    static let waitLimit: TimeInterval = 5 * 60
+
+    func idleLimit(live: Bool) -> TimeInterval? {
+        if self == .waiting { return live ? nil : Self.waitLimit }
+        return 55
+    }
+
+    enum Event { case resume, stop }
+
+    static func event(_ update: SpeechStream.Update) -> Event? {
+        guard update.complete else { return nil }
+        let text = update.text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("включи"), MicrophoneCommand.parse(text) == .enable { return .resume }
+        if text == "стоп" || MicrophoneCommand.parse(text) == .fullStop { return .stop }
+        return nil
     }
 }
 
@@ -214,6 +239,7 @@ final class Voice {
     var onProblem: (String) -> Void = { _ in }
     var onLevel: (CGFloat) -> Void = { _ in }
     var onListening: (Bool) -> Void = { _ in }
+    var liveActive: () -> Bool = { false }
     var onPreparing: () -> Void = {}
     var onDictation: (SpeechStream.Update) -> Void = { _ in }
     var onDictationEnd: () -> Void = {}
@@ -240,6 +266,9 @@ final class Voice {
     private var phrase = ""
     private(set) var listening = false
     private(set) var requested = false
+    private(set) var activation = VoiceActivation.disabled
+    private var wakeDeadline: TimeInterval?
+    var supportsActivation: Bool { language == "ru-RU" && OfflineSpeech.available(language) }
 
     static var microphoneAccess: String {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
@@ -260,6 +289,7 @@ final class Voice {
             onProblem("Для субтитров с микрофона выберите русский или английский с локальной моделью.")
             return
         }
+        if activation != .disabled { stop() }
         // Keep the tap running when switching from a spoken command. Do
         // not lose the words immediately after the command or send them on.
         dictating = true
@@ -270,6 +300,7 @@ final class Voice {
     // Route before stop-word detection, previews or submission to Codex.
     // The dictation microphone is a text source, never a command channel.
     func receiveOffline(_ update: SpeechStream.Update) {
+        guard activation != .waiting else { return }
         if dictating {
             onDictation(update)
         } else if Self.isStop(update.text) {
@@ -282,6 +313,48 @@ final class Voice {
             if update.complete && !text.isEmpty { onPhrase(text) }
             else { onText(text) }
         }
+    }
+
+    // Only an explicit user gesture or local command may start audio input.
+    // A saved choice of mode never starts capture by itself.
+    func startVoiceActivation(waiting: Bool = true) {
+        guard supportsActivation, !dictating, !requested || listening else { return }
+        activation = waiting ? .waiting : .active
+        if requested { restartLocalInput() }
+        else { start() }
+    }
+
+    @discardableResult
+    func pauseForActivation() -> Bool {
+        guard activation == .active, listening, !dictating else { return false }
+        activation = .waiting
+        restartLocalInput()
+        return true
+    }
+
+    func enteredLive() {
+        if activation == .waiting && listening { resetIdle(generation) }
+    }
+
+    private func receiveActivation(_ event: VoiceActivation.Event, token: Int) {
+        guard generation == token, requested, listening, activation == .waiting else { return }
+        let permitted = wakeDeadline.map { ProcessInfo.processInfo.systemUptime < $0 } ?? liveActive()
+        guard event == .resume, permitted else { stop(); return }
+        activation = .active
+        restartLocalInput()
+    }
+
+    // Discard queued audio and the previous recognizer on both transitions.
+    // No words captured during standby can become a command after waking.
+    private func restartLocalInput() {
+        endSegment()
+        listening = false
+        onPreparing()
+        guard supportsActivation, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            fail("Для голосового включения нужны доступ к микрофону и русский язык на Mac.")
+            return
+        }
+        startOffline(generation)
     }
 
     func prepare() {
@@ -303,6 +376,7 @@ final class Voice {
         requested = true
         generation += 1
         let token = generation
+        onPreparing()
         let access = AVCaptureDevice.authorizationStatus(for: .audio)
         if access == .authorized {
             beginAuthorized(token)
@@ -323,6 +397,10 @@ final class Voice {
             startOffline(token)
             return
         }
+        guard activation == .disabled else {
+            fail("Голосовое включение доступно только с локальным распознаванием.")
+            return
+        }
         SFSpeechRecognizer.requestAuthorization { [weak self] status in
             DispatchQueue.main.async {
                 guard let self = self, self.generation == token else { return }
@@ -333,7 +411,6 @@ final class Voice {
     }
 
     private func startOffline(_ token: Int) {
-        onPreparing()
         let node = engine.inputNode
         let format = node.outputFormat(forBus: 0)
         guard format.channelCount > 0, format.sampleRate >= 16000, format.commonFormat == .pcmFormatFloat32 else {
@@ -426,16 +503,19 @@ final class Voice {
     private func startMicrophone(_ node: AVAudioInputNode, format: AVAudioFormat, token: Int,
                                  stream: SpeechStream?, request: SFSpeechAudioBufferRecognitionRequest?) {
         let queue = decodeQueue
+        let waiting = activation == .waiting
         let slots = DispatchSemaphore(value: 32)
         node.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             request?.append(buffer)
             guard let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
             let count = Int(buffer.frameLength)
             let level = Self.level(samples, count: count)
-            DispatchQueue.main.async {
-                guard let self = self, self.generation == token else { return }
-                self.endpoint.sample(level, now: ProcessInfo.processInfo.systemUptime)
-                self.onLevel(level)
+            if !waiting {
+                DispatchQueue.main.async {
+                    guard let self = self, self.generation == token else { return }
+                    self.endpoint.sample(level, now: ProcessInfo.processInfo.systemUptime)
+                    self.onLevel(level)
+                }
             }
             guard let stream = stream else { return }
             guard slots.wait(timeout: .now()) == .success else {
@@ -452,6 +532,12 @@ final class Voice {
                     guard let self = self,
                           let update = try self.decoder.process(token, stream: stream, pcm: pcm, level: level,
                                                                dictating: self.splitDictation) else { return }
+                    if waiting {
+                        if let event = VoiceActivation.event(update) {
+                            DispatchQueue.main.async { [weak self] in self?.receiveActivation(event, token: token) }
+                        }
+                        return
+                    }
                     DispatchQueue.main.async { [weak self] in
                         guard let self = self, self.generation == token else { return }
                         if update.complete || self.dictating { self.resetIdle(token) }
@@ -481,11 +567,21 @@ final class Voice {
 
     private func resetIdle(_ token: Int) {
         idle?.invalidate()
-        idle = Timer.scheduledTimer(withTimeInterval: 55, repeats: false) { [weak self] _ in
+        idle = nil
+        wakeDeadline = nil
+        let waiting = activation == .waiting
+        // A visible LIVE session is stopped on hide, sleep and screen loss.
+        // In that session the user may return to a long task at any time.
+        guard let timeout = activation.idleLimit(live: liveActive()) else { return }
+        wakeDeadline = waiting ? ProcessInfo.processInfo.systemUptime + timeout : nil
+        let timer = Timer(timeInterval: timeout, repeats: false) { [weak self] _ in
             guard let self = self, self.generation == token else { return }
+            if self.pauseForActivation() { return }
             self.stop()
-            self.onProblem("Микрофон выключен после паузы.")
+            self.onProblem(waiting ? "Ожидание завершено. Микрофон выключен." : "Микрофон выключен после паузы.")
         }
+        idle = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func finishPhrase() {
@@ -504,6 +600,7 @@ final class Voice {
         generation += 1
         decoder.select(nil)
         idle?.invalidate()
+        wakeDeadline = nil
         silence?.invalidate()
         if installed {
             engine.stop()
@@ -521,6 +618,7 @@ final class Voice {
 
     func stop() {
         let warm = listening && lastOfflineRate != nil
+        activation = .disabled
         requested = false
         endSegment()
         listening = false

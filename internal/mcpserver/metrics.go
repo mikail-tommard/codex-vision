@@ -57,9 +57,15 @@ var focusMatchRE = regexp.MustCompile(`AX windows=([0-9]{1,4}), bounds matches=(
 func diagnosticReason(message string) string {
 	s := strings.ToLower(message)
 	switch {
+	case strings.Contains(s, "scroll cursor") && strings.Contains(s, "outside focused window"):
+		return "scroll_cursor_outside_window"
+	case strings.Contains(s, "cursor moved during scroll target check"):
+		return "scroll_cursor_moved"
+	case strings.Contains(s, "scroll target not confirmed") || strings.Contains(s, "requested scroll window is not the focused window"):
+		return "scroll_target_unconfirmed"
 	case strings.Contains(s, "cannot uniquely match window") || strings.Contains(s, "focused accessibility window matches"):
 		return "window_match_ambiguous"
-	case strings.Contains(s, "cannot read focused") || strings.Contains(s, "no visible foreground"):
+	case strings.Contains(s, "cannot read focused") || strings.Contains(s, "no visible foreground") || strings.Contains(s, "no accessible focused window"):
 		return "active_window_unavailable"
 	case strings.Contains(s, "geometry") || strings.Contains(s, "window identity"):
 		return "window_identity_changed"

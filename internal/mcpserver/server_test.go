@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -298,6 +299,79 @@ func TestSmoothMouseArgumentsThroughMCP(t *testing.T) {
 	}
 }
 
+type focusGapDesktop struct {
+	mock.Desktop
+	firstErr string
+	reads    atomic.Int32
+}
+
+func (d *focusGapDesktop) Active(ctx context.Context) (platform.Window, error) {
+	if d.reads.Add(1) == 1 {
+		return platform.Window{}, fmt.Errorf("%s", d.firstErr)
+	}
+	return d.Desktop.Active(ctx)
+}
+
+func TestInitialForegroundRecheckOnlyForMissingWindow(t *testing.T) {
+	for _, tt := range []struct {
+		name, reason string
+		wantReads    int
+	}{
+		{"missing", "no visible foreground window", 2},
+		{"ax", "cannot read focused application (native error -25212; AX missing-value fallback used)", 2},
+		{"ambiguous", "focused Accessibility window matches 2 Quartz windows", 1},
+		{"denied", "accessibility permission denied", 1},
+		{"changed", "foreground changed during focus confirmation", 1},
+		{"cancelled", "no visible foreground window", 1},
+		{"after_input", "no visible foreground window", 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.Mode = "assist"
+			cfg.AllowedProcesses = []string{"mock.exe"}
+			d := &focusGapDesktop{firstErr: tt.reason}
+			_, svc := connectDesktop(t, cfg, d)
+			svc.ForegroundCapture = true
+			ctx := t.Context()
+			if tt.name == "cancelled" {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 10*time.Millisecond)
+				defer cancel()
+			}
+			var id string
+			if tt.name == "after_input" {
+				w, _ := d.Desktop.Active(ctx)
+				id = svc.LiveRefreshWindow(ctx, w)
+			} else {
+				id = svc.LiveInputWindow(ctx)
+			}
+			if int(d.reads.Load()) != tt.wantReads || (id != "") != (tt.wantReads == 2) || len(d.Actions) != 0 {
+				t.Fatal(id, d.reads.Load(), d.Actions)
+			}
+		})
+	}
+}
+
+func TestInitialForegroundPreservesRequestedWindow(t *testing.T) {
+	for _, expected := range []string{"mock-window", "other-window"} {
+		d := &focusGapDesktop{firstErr: "no visible foreground window"}
+		c, svc := connectDesktop(t, config.Default(), d)
+		svc.ForegroundCapture = true
+		res, err := c.CallTool(t.Context(), &mcp.CallToolParams{Name: "desktop_observe", Arguments: map[string]any{
+			"window_id": expected, "interval_ms": 250, "min_delivery_ms": 250, "include_controls": false,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.IsError != (expected != "mock-window") {
+			t.Fatal(expected, res.Content[0].(*mcp.TextContent).Text)
+		}
+		if d.reads.Load() < 2 || len(d.Actions) != 0 {
+			t.Fatal("foreground verification changed focus")
+		}
+	}
+}
+
 const signedChromePath = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 const signedChromeAlias = "/private/var/folders/test/X/com.google.Chrome.code_sign_clone/session/Google Chrome.app.bundle/Contents/MacOS/Google Chrome"
 
@@ -313,6 +387,43 @@ func (d *signedAliasDesktop) Windows(ctx context.Context) ([]platform.Window, er
 	offscreen := false
 	return []platform.Window{{ID: "chrome", Process: signedChromeAlias, OnScreen: &offscreen, Bounds: platform.Rect{Width: 640, Height: 480}}, {ID: "denied", Process: "/Applications/Denied.app/Contents/MacOS/Denied", Bounds: platform.Rect{Width: 100, Height: 100}}}, ctx.Err()
 }
+
+func TestLiveForegroundUsesVerifiedChromeIdentity(t *testing.T) {
+	cfg := config.Default()
+	cfg.Mode = "assist"
+	cfg.AllowedProcesses = []string{signedChromePath}
+	d := &signedAliasDesktop{launchDesktop: launchDesktop{process: signedChromeAlias}, verified: true}
+	d.Actions = []platform.Action{{Tool: "app_launch"}}
+	_, svc := connectDesktop(t, cfg, d)
+	svc.ForegroundCapture = true
+	ctx := t.Context()
+	w, err := d.Active(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svc.LiveInputWindow(ctx) != w.ID || svc.LiveRefreshWindow(ctx, w) != w.ID {
+		t.Fatal("verified Chrome was not available for a foreground observation")
+	}
+	changed := w
+	changed.Title = "Another board"
+	if svc.LiveRefreshWindow(ctx, changed) != "" {
+		t.Fatal("refreshed a different board")
+	}
+	svc.Config.AllowedProcesses = []string{signedChromeAlias}
+	if svc.LiveInputWindow(ctx) != "" {
+		t.Fatal("verified grant removed from panel list")
+	}
+	svc.Config.AllowedProcesses = []string{signedChromePath}
+	d.verified = false
+	if svc.LiveInputWindow(ctx) != "" || svc.LiveRefreshWindow(ctx, w) != "" {
+		t.Fatal("stale or unverified identity accepted")
+	}
+	d.process = signedChromePath
+	if svc.LiveInputWindow(ctx) != w.ID || svc.LiveRefreshWindow(ctx, w) != "" {
+		t.Fatal("exact grant or raw process change handled incorrectly")
+	}
+}
+
 func TestMCPReportsSignedClonePermissionAndAcceptsLaunchConfirmation(t *testing.T) {
 	for _, verified := range []bool{true, false} {
 		t.Run(fmt.Sprint(verified), func(t *testing.T) {

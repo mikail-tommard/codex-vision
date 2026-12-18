@@ -313,6 +313,9 @@ func TestCLIQuestionInstructions(t *testing.T) {
 	d, _, _ := setupEditor(t)
 	params := testThreadParams(t, d)
 	prompt := params["developerInstructions"].(string)
+	if !strings.Contains(prompt, cliHistoryInstructions) {
+		t.Fatal("missing CLI history navigation guidance")
+	}
 	if !strings.Contains(prompt, cliQuestionInstructions) || strings.Contains(prompt, "file tools or another agent") {
 		t.Fatal("an explicit question to the open CLI is still blocked")
 	}
@@ -328,8 +331,9 @@ func TestCLIQuestionInstructions(t *testing.T) {
 	}
 	for _, assist := range []bool{false, true} {
 		limited, _ := testDesktop(t, assist) // guide or mouse-only
-		if strings.Contains(testThreadParams(t, limited)["developerInstructions"].(string), cliQuestionInstructions) {
-			t.Fatal("offered to type without keyboard access")
+		prompt := testThreadParams(t, limited)["developerInstructions"].(string)
+		if strings.Contains(prompt, cliQuestionInstructions) || strings.Contains(prompt, cliHistoryInstructions) {
+			t.Fatal("offered keyboard input without keyboard access")
 		}
 	}
 }
@@ -342,7 +346,7 @@ func TestCLIQuestionUsesFreshDraftView(t *testing.T) {
 		question := "Как связаны модули проекта?"
 		draft := d.panelTool(t.Context(), "desktop_act", raw(object{
 			"view_id": view, "steps": []object{{"action": "type", "text": question}}, "wait_ms": 2000,
-		}), "rapid", "", nil, nil, true)
+		}), panelCall{speed: "rapid", quick: true})
 		if !draft.hasImage() || len(editor.Actions) != 1 || editor.Actions[0].Text != question {
 			t.Fatal("missing draft or unexpected input")
 		}
@@ -353,7 +357,7 @@ func TestCLIQuestionUsesFreshDraftView(t *testing.T) {
 		editor.switched.Store(switched)
 		enter := raw(object{"view_id": id, "steps": []object{{"action": "press", "key": "ENTER"}},
 			"wait_for": "response", "wait_ms": 450, "image_on_timeout": true})
-		sent := d.panelTool(t.Context(), "desktop_act", enter, "rapid", "", nil, nil, true)
+		sent := d.panelTool(t.Context(), "desktop_act", enter, panelCall{speed: "rapid", quick: true})
 		if switched {
 			if sent.Success || len(editor.Actions) != 1 {
 				t.Fatal("sent the question to another window")
@@ -364,7 +368,7 @@ func TestCLIQuestionUsesFreshDraftView(t *testing.T) {
 			len(editor.Actions[1].Keys) != 1 || editor.Actions[1].Keys[0] != "ENTER" {
 			t.Fatal("expected a single submission")
 		}
-		if d.panelTool(t.Context(), "desktop_act", enter, "rapid", "", nil, nil, true).Success || len(editor.Actions) != 2 {
+		if d.panelTool(t.Context(), "desktop_act", enter, panelCall{speed: "rapid", quick: true}).Success || len(editor.Actions) != 2 {
 			t.Fatal("question submitted again from the consumed view")
 		}
 	}

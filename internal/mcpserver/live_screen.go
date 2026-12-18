@@ -6,6 +6,7 @@ import (
 	"errors"
 	"image"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -233,6 +234,37 @@ func (s *Service) LiveWindows(ctx context.Context) ([]platform.Window, error) {
 	return windows, nil
 }
 
+// MissingLiveForeground identifies a gap in the native foreground read.
+// Permission failures, ambiguous targets and mismatched windows are distinct.
+func MissingLiveForeground(reason string) bool {
+	return reason == "no visible foreground window" ||
+		strings.HasPrefix(reason, "cannot read focused application (native error -25212;") ||
+		strings.HasPrefix(reason, "cannot read focused application (native error -25204;") ||
+		strings.HasPrefix(reason, "no accessible focused window (native error -25212;")
+}
+
+// The panel can resign key status just before macOS publishes the next
+// focused window. Allow one short read-only recheck for that gap. Never
+// retry activation, input, identity mismatches or the final focus check.
+func (s *Service) observationForeground(ctx context.Context) (platform.Window, error) {
+	w, err := s.Desktop.Active(ctx)
+	if err == nil || !s.ForegroundCapture || ctx.Err() != nil || w.ID != "" {
+		return w, err
+	}
+	if !MissingLiveForeground(err.Error()) {
+		return w, err
+	}
+	select {
+	case <-ctx.Done():
+		return platform.Window{}, ctx.Err()
+	case <-time.After(45 * time.Millisecond):
+	}
+	if err := s.Session.ObservationError(); err != nil {
+		return platform.Window{}, err
+	}
+	return s.Desktop.Active(ctx)
+}
+
 // LiveInputWindow identifies a candidate for an early desktop_observe.
 // It never changes focus or creates a view. Observation and actuation still
 // validate the requested window independently.
@@ -250,19 +282,40 @@ func (s *Service) liveInputWindow(ctx context.Context, expected *platform.Window
 	if !s.ForegroundCapture || s.Config.Mode != "assist" || !s.Config.Images || s.recovery.status().Required {
 		return ""
 	}
-	var w platform.Window
+	var id string
 	err := s.panelRead(ctx, func(ctx context.Context) error {
-		var err error
-		w, err = s.Desktop.Active(ctx)
-		return err
+		read := s.Desktop.Active
+		if expected == nil {
+			read = s.observationForeground
+		}
+		w, err := read(ctx)
+		if err != nil {
+			return err
+		}
+		if !w.Bounds.Valid() || w.Process == "" || w.ID == "" {
+			return nil
+		}
+		if expected != nil && (!sameAgentWindow(w, *expected) || w.Title != expected.Title) {
+			return nil
+		}
+		// Use the same native process verification as desktop_observe.
+		// A signed clone retains its raw path for window identity checks.
+		windows, err := s.Session.DescribeWindows(ctx, []platform.Window{w})
+		if err != nil {
+			return err
+		}
+		// The panel's current list can be narrower than the session grants.
+		// Check the verified grant against both, never the clone name alone.
+		info := windows[0]
+		if info.ProcessAllowed != nil && *info.ProcessAllowed && slices.Contains(s.Config.AllowedProcesses, info.AllowedProcess) {
+			id = w.ID
+		}
+		return nil
 	})
-	if err != nil || !w.Bounds.Valid() || w.Process == "" || !slices.Contains(s.Config.AllowedProcesses, w.Process) {
+	if err != nil {
 		return ""
 	}
-	if expected != nil && (!sameAgentWindow(w, *expected) || w.Title != expected.Title) {
-		return ""
-	}
-	return w.ID
+	return id
 }
 
 func windowByID(windows []platform.Window, id string) (*platform.Window, error) {

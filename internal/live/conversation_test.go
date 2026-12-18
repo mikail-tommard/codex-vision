@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ type dialoguePanel struct {
 	ctx     context.Context
 	ticks   chan time.Time
 	opening chan connection
+	exit    chan error
 }
 
 func dialogue(t *testing.T, d *Desktop) *dialoguePanel {
@@ -24,14 +26,17 @@ func dialogue(t *testing.T, d *Desktop) *dialoguePanel {
 	ctx, cancel := context.WithCancel(t.Context())
 	p := &dialoguePanel{
 		panelFixture: &panelFixture{make(chan packet), make(chan object, 16), make(chan object, 64), make(chan command)},
-		ctx:          ctx, ticks: make(chan time.Time), opening: make(chan connection, 1),
+		ctx:          ctx,
+		ticks:        make(chan time.Time),
+		opening:      make(chan connection, 1),
+		exit:         make(chan error, 1),
 	}
 	rpc := &link{ctx: ctx, in: p.in, out: p.out, reopen: func() <-chan connection { return p.opening }}
-	exit := make(chan error, 1)
 	go func() {
-		exit <- interactOnTicks(ctx, rpc, "thread", d, p.commands, func(e object) { p.ui <- e }, p.ticks)
+		defer close(p.exit)
+		p.exit <- interactOnTicks(ctx, rpc, "thread", d, p.commands, func(e object) { p.ui <- e }, p.ticks)
 	}()
-	t.Cleanup(func() { cancel(); next(t, exit) })
+	t.Cleanup(func() { cancel(); next(t, p.exit) })
 	p.wait(t, "ready")
 	return p
 }
@@ -82,7 +87,7 @@ func TestLargeVisualContextRefreshesBeforeFifthRequest(t *testing.T) {
 		oldImage = input[1]["url"].(string)
 		tokens := i * 10000
 		if i == 4 {
-			tokens = 164705
+			tokens = 57382
 		}
 		p.complete("thread", id, "ответ-"+id, tokens)
 		p.wait(t, "done")
@@ -146,6 +151,25 @@ func TestMissingTurnIDDoesNotBlockNextRequest(t *testing.T) {
 	}
 }
 
+func TestLateStartAfterTimeoutIsInterruptedOnce(t *testing.T) {
+	d, _ := testDesktop(t, false)
+	p := dialogue(t, d)
+	p.commands <- command{Type: "submit", Text: "задержка запуска"}
+	start := next(t, p.out)
+	p.ticks <- time.Now().Add(31 * time.Second)
+	p.wait(t, "stopping")
+	p.in <- packet{ID: raw(start["id"]), Result: raw(object{"turn": object{"id": "late"}})}
+	p.in <- packet{Method: "turn/started", Params: raw(object{"threadId": "thread", "turn": object{"id": "late"}})}
+	if req := next(t, p.out); req["method"] != "turn/interrupt" || req["params"].(object)["turnId"] != "late" {
+		t.Fatal(req["method"])
+	}
+	p.in <- packet{Method: "turn/completed", Params: raw(object{"threadId": "thread", "turn": object{"id": "late", "status": "interrupted"}})}
+	e := next(t, p.ui)
+	if e["type"] != "unresponsive" || !strings.Contains(fmt.Sprint(e["text"]), "не подтвердил запуск") || len(p.out) != 0 {
+		t.Fatal(e)
+	}
+}
+
 func TestDisconnectedPanelKeepsShortcutsAndRetriesOnHumanRequest(t *testing.T) {
 	d, screen := testDesktop(t, false)
 	p := dialogue(t, d)
@@ -180,7 +204,116 @@ func TestDisconnectedPanelKeepsShortcutsAndRetriesOnHumanRequest(t *testing.T) {
 	}
 }
 
-func TestUnresponsiveTurnDoesNotReplay(t *testing.T) {
+func TestLongSilenceAfterObservationKeepsOriginalTurn(t *testing.T) {
+	d, _ := testDesktop(t, false)
+	p := dialogue(t, d)
+	p.commands <- command{Type: "submit", Text: "посмотри и подумай"}
+	p.accept(t, "thread", "slow")
+	p.in <- packet{ID: raw(15), Method: "item/tool/call", Params: raw(object{
+		"threadId": "thread", "turnId": "slow", "callId": "a", "tool": "desktop_observe", "arguments": object{},
+	})}
+	if reply := next(t, p.out); !reply["result"].(toolReply).Success {
+		t.Fatal("observation failed")
+	}
+	p.wait(t, "tool_end")
+	now := time.Now()
+	for _, seconds := range []int{13, 61, 143, 599, 601, 3600, 86400} {
+		p.ticks <- now.Add(time.Duration(seconds)*time.Second + 100*time.Millisecond)
+		p.wait(t, "waiting")
+		if len(p.out) != 0 {
+			t.Fatal("sent a request during silent reasoning")
+		}
+	}
+	p.complete("thread", "slow", "ответ после паузы", 68908)
+	if e := next(t, p.ui); e["type"] != "waiting" || e["count"] != 0 {
+		t.Fatal("wait notice did not clear", e)
+	}
+	if e := next(t, p.ui); e["type"] != "answer" || e["text"] != "ответ после паузы" {
+		t.Fatal(e)
+	}
+	p.wait(t, "done")
+	if len(p.out) != 0 {
+		t.Fatal("replayed the request or interrupted the reply")
+	}
+}
+
+func TestLongTurnAcceptsCorrectionAndKeepsWorking(t *testing.T) {
+	d, _ := testDesktop(t, false)
+	p := dialogue(t, d)
+	p.commands <- command{Type: "submit", Text: "посмотри"}
+	p.accept(t, "thread", "long")
+	p.ticks <- time.Now().Add(15 * time.Minute)
+	p.wait(t, "waiting")
+	p.commands <- command{Type: "submit", Text: "проверь ещё раз"}
+	steer := next(t, p.out)
+	if steer["method"] != "turn/steer" || steer["params"].(object)["expectedTurnId"] != "long" {
+		t.Fatal(steer["method"])
+	}
+	p.in <- packet{ID: raw(steer["id"]), Result: raw(object{"turnId": "long"})}
+	p.in <- packet{ID: raw(25), Method: "item/tool/call", Params: raw(object{
+		"threadId": "thread", "turnId": "long", "callId": "after-correction", "tool": "desktop_observe", "arguments": object{},
+	})}
+	if reply := next(t, p.out); !reply["result"].(toolReply).Success {
+		t.Fatal("observation after correction failed")
+	}
+	p.complete("thread", "long", "готово", 3500)
+	p.wait(t, "answer")
+	p.wait(t, "done")
+	if len(p.out) != 0 {
+		t.Fatal("replayed the correction or started another turn")
+	}
+}
+
+func TestCancelWhileWaitingRefreshesOnlyOnNewHumanRequest(t *testing.T) {
+	d, _ := streamDesktop(t)
+	p := dialogue(t, d)
+	p.commands <- command{Type: "live_start", Scope: "desktop"}
+	p.ticks <- time.Now()
+	p.wait(t, "live_ready")
+	c := command{Type: "submit", Live: true, Scope: "desktop", Text: "старая команда"}
+	p.commands <- c
+	p.accept(t, "thread", "slow")
+	p.ticks <- time.Now().Add(2 * time.Hour)
+	p.wait(t, "waiting")
+	p.commands <- command{Type: "cancel_task"}
+	if req := next(t, p.out); req["method"] != "turn/interrupt" || req["params"].(object)["turnId"] != "slow" {
+		t.Fatal(req["method"])
+	}
+	p.in <- packet{Method: "turn/completed", Params: raw(object{"threadId": "thread", "turn": object{"id": "slow", "status": "interrupted"}})}
+	p.wait(t, "stopped")
+	if len(p.out) != 0 {
+		t.Fatal("retried after manual cancellation")
+	}
+	c.Text = "новая команда"
+	p.commands <- c
+	p.connect(t, "fresh")
+	input := p.accept(t, "fresh", "new")
+	if len(input) != 3 || input[1]["type"] != "image" || input[2]["text"] != c.Text {
+		t.Fatal("lost LIVE or included the cancelled request")
+	}
+}
+
+func TestEmergencyStopStillEndsLongTurn(t *testing.T) {
+	d, screen := testDesktop(t, true)
+	p := dialogue(t, d)
+	p.commands <- command{Type: "submit", Text: "долгая задача"}
+	p.accept(t, "thread", "long")
+	now := time.Now().Add(time.Hour)
+	p.ticks <- now
+	p.wait(t, "waiting")
+	if err := os.WriteFile(d.svc.Config.StopFile, []byte("stop"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p.ticks <- now.Add(time.Second)
+	if err := next(t, p.exit); err == nil || !strings.Contains(err.Error(), "Аварийная остановка") {
+		t.Fatal("expected an emergency stop", err)
+	}
+	if len(p.out) != 0 || len(screen.Actions) != 0 {
+		t.Fatal("unexpected work after emergency stop")
+	}
+}
+
+func TestManualStopDuringLongRetryDoesNotReplay(t *testing.T) {
 	for _, ack := range []bool{true, false} {
 		t.Run(fmt.Sprint("interrupt_ack_", ack), func(t *testing.T) {
 			d, _ := testDesktop(t, false)
@@ -196,18 +329,25 @@ func TestUnresponsiveTurnDoesNotReplay(t *testing.T) {
 			p.in <- packet{Method: "item/agentMessage/delta", Params: raw(object{"threadId": "thread", "turnId": "old", "delta": "late"})}
 			p.in <- packet{Method: "account/rateLimits/updated", Params: raw(object{})}
 			p.in <- packet{Method: "error", Params: raw(object{"threadId": "thread", "turnId": "bad", "willRetry": true})}
-			p.ticks <- now.Add(61 * time.Second)
+			if e := next(t, p.ui); e["type"] != "waiting" || e["retrying"] != true {
+				t.Fatal(e)
+			}
+			p.ticks <- now.Add(10*time.Minute + time.Second)
+			if e := next(t, p.ui); e["type"] != "waiting" || e["retrying"] != true || len(p.out) != 0 {
+				t.Fatal("interrupted an accepted turn during a retry", e)
+			}
+			p.commands <- command{Type: "cancel_task"}
 			if req := next(t, p.out); req["method"] != "turn/interrupt" || req["params"].(object)["turnId"] != "bad" {
 				t.Fatal(req["method"])
 			}
 			p.wait(t, "stopping")
 			if ack {
 				p.in <- packet{Method: "turn/completed", Params: raw(object{"threadId": "thread", "turn": object{"id": "bad", "status": "interrupted"}})}
-				p.wait(t, "unresponsive")
+				p.wait(t, "stopped")
 				p.commands <- command{Type: "submit", Text: "новая команда"}
 				p.connect(t, "fresh")
 			} else {
-				p.ticks <- now.Add(66 * time.Second)
+				p.ticks <- now.Add(10*time.Minute + 6*time.Second)
 				p.wait(t, "refreshing")
 				p.wait(t, "unresponsive")
 				if len(p.out) != 0 {
@@ -228,31 +368,101 @@ func TestUnresponsiveTurnDoesNotReplay(t *testing.T) {
 	}
 }
 
-func TestQuietDeadlineUsesOnlyCurrentProgress(t *testing.T) {
+func TestWaitIndicatorUsesOnlyCurrentProgress(t *testing.T) {
 	now := time.Now()
 	task := turn{history: &conversation{}, startID: "1", id: "current", lastProgress: now}
-	var notices []int
-	emit := func(e object) { notices = append(notices, e["count"].(int)) }
-	if task.silent(now.Add(15*time.Second), emit) || task.silent(now.Add(15500*time.Millisecond), emit) ||
-		len(notices) != 1 || notices[0] != 15 {
+	var notices []object
+	emit := func(e object) { notices = append(notices, e) }
+	task.reportWait(now.Add(11*time.Second), emit)
+	task.reportWait(now.Add(15*time.Second), emit)
+	task.reportWait(now.Add(15500*time.Millisecond), emit)
+	task.onNotification("error", notice{TurnID: "old", WillRetry: true}, now, emit)
+	task.onNotification("item/agentMessage/delta", notice{TurnID: "old", Delta: "late"}, now, emit)
+	if len(notices) != 1 || notices[0]["count"] != 15 {
+		t.Fatal(notices)
+	}
+	task.onNotification("error", notice{TurnID: "current", WillRetry: true}, now.Add(17*time.Second), emit)
+	task.reportWait(now.Add(40*time.Second), emit)
+	if len(notices) != 3 || notices[1]["retrying"] != true || notices[2]["retrying"] != true || notices[2]["count"] != 40 {
 		t.Fatal(notices)
 	}
 	task.onNotification("item/reasoning/summaryTextDelta", notice{TurnID: "current", Delta: "progress"}, now.Add(45*time.Second), emit)
-	if len(notices) != 2 || notices[1] != 0 || task.silent(now.Add(70*time.Second), emit) {
+	task.reportWait(now.Add(50*time.Second), emit)
+	if len(notices) != 4 || notices[3]["count"] != 0 || task.retrying || task.retries != 1 || task.longestWait != 40 {
 		t.Fatal(notices)
 	}
 	task.holding = true
-	if task.silent(now.Add(110*time.Second), emit) {
-		t.Fatal("interrupted a human clarification")
-	}
+	task.reportWait(now.Add(110*time.Second), emit)
 	task.holding = false
 	task.job = &job{}
-	if task.silent(now.Add(110*time.Second), emit) {
-		t.Fatal("interrupted a running local tool")
+	task.reportWait(now.Add(110*time.Second), emit)
+	if len(notices) != 4 {
+		t.Fatal("reported waiting during a clarification or local tool", notices)
 	}
 	task.job = nil
-	if !task.silent(now.Add(110*time.Second), emit) {
-		t.Fatal("ignored a stalled response")
+	task.reportWait(now.Add(110*time.Second), emit)
+	if len(notices) != 5 || notices[4]["count"] != 65 || notices[4]["retrying"] != false {
+		t.Fatal(notices)
+	}
+}
+
+func TestTurnFailureExplainsCauseWithoutReplaying(t *testing.T) {
+	for _, tc := range []struct {
+		info any
+		want string
+	}{
+		{"contextWindowExceeded", "Контекст"},
+		{"usageLimitExceeded", "квоту"},
+		{"rateLimitExceeded", "Слишком много запросов"},
+		{"serverOverloaded", "перегружен"},
+		{object{"responseTooManyFailedAttempts": object{"httpStatusCode": 403}}, "HTTP 403"},
+		{object{"responseStreamConnectionFailed": object{"httpStatusCode": 403}}, "HTTP 403"},
+		{object{"responseStreamDisconnected": object{"httpStatusCode": 503}}, "Связь"},
+		{object{"responseTooManyFailedAttempts": object{}}, "нескольких попыток"},
+		{nil, "не завершил"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			d, _ := testDesktop(t, false)
+			p := dialogue(t, d)
+			p.commands <- command{Type: "submit", Text: "вопрос"}
+			p.accept(t, "thread", "failed")
+			p.wait(t, "working")
+			p.in <- packet{Method: "turn/completed", Params: raw(object{"threadId": "thread", "turn": object{
+				"id": "failed", "status": "failed", "error": object{"codexErrorInfo": tc.info, "message": "private text"},
+			}})}
+			e := next(t, p.ui)
+			msg, _ := e["text"].(string)
+			if e["type"] != "error" || !strings.Contains(msg, tc.want) || strings.Contains(msg, "private") || len(p.out) != 0 {
+				t.Fatal(e)
+			}
+		})
+	}
+}
+
+func TestForbiddenRetryIsVisibleAndClearsOnProgress(t *testing.T) {
+	if responseError("unexpected status 403 Forbidden: private details") != accessDenied {
+		t.Fatal("missed access refusal")
+	}
+	d, _ := testDesktop(t, false)
+	p := dialogue(t, d)
+	p.commands <- command{Type: "submit", Text: "вопрос"}
+	p.accept(t, "thread", "slow")
+	p.wait(t, "working")
+	p.in <- packet{Method: "error", Params: raw(object{"threadId": "thread", "turnId": "slow", "willRetry": true,
+		"error": object{"message": "unexpected status 403 Forbidden: private details"}})}
+	p.ticks <- time.Now().Add(14 * time.Second)
+	for range 2 {
+		if e := next(t, p.ui); e["type"] != "waiting" || e["forbidden"] != true || strings.Contains(string(raw(e)), "private") {
+			t.Fatal(e)
+		}
+	}
+	p.complete("thread", "slow", "ответ", 3000)
+	if e := next(t, p.ui); e["count"] != 0 || e["forbidden"] == true {
+		t.Fatal(e)
+	}
+	p.wait(t, "done")
+	if len(p.out) != 0 {
+		t.Fatal("resent the turn")
 	}
 }
 

@@ -74,14 +74,18 @@ func (t *turn) wantsFrame(images bool) bool {
 // window. The optional view is produced by the same MCP call as an explicit
 // observation. An overview is never converted into an input view.
 func (d *Desktop) foregroundView(ctx context.Context, expected, speed string) []object {
+	return d.captureForeground(ctx, expected, speed).initialImage()
+}
+
+func (d *Desktop) captureForeground(ctx context.Context, expected, speed string) toolReply {
 	ctx, cancel := context.WithTimeout(ctx, 450*time.Millisecond)
 	defer cancel()
 	id := d.svc.LiveInputWindow(ctx)
 	if id == "" || (expected != "" && id != expected) {
-		return nil
+		return toolReply{}
 	}
 	args, _ := json.Marshal(object{"window_id": id})
-	return d.call(ctx, "desktop_observe", args, speed).initialImage()
+	return d.call(ctx, "desktop_observe", args, speed)
 }
 
 func (d *Desktop) afterFocus(ctx context.Context, raw json.RawMessage, speed string, r *toolReply) {
@@ -91,38 +95,56 @@ func (d *Desktop) afterFocus(ctx context.Context, raw json.RawMessage, speed str
 	if !r.Success || r.hasImage() || json.Unmarshal(raw, &args) != nil || args.ID == "" {
 		return
 	}
-	view := d.foregroundView(ctx, args.ID, speed)
+	fresh := d.captureForeground(ctx, args.ID, speed)
+	view := fresh.initialImage()
 	if len(view) == 2 {
+		r.imageKey = fresh.imageKey
 		r.Items = append(r.Items, object{"type": "inputText", "text": view[0]["text"]},
 			object{"type": "inputImage", "imageUrl": view[1]["url"]})
 	}
 }
 
-// Only an ordinary, standalone Live action can use the shorter wait. Local
-// sequences must still see a stable transition before posting another batch.
-func (d *Desktop) panelTool(ctx context.Context, name string, raw json.RawMessage, speed, scope string, shot *mcpserver.LiveSnapshot, stream *mcpserver.LiveStream, quick bool) toolReply {
-	if name != "desktop_act" || !quick || speed != "rapid" || (scope != "" && scope != "desktop") {
-		return d.scopeTool(ctx, name, raw, speed, scope, shot, stream)
-	}
-	var args map[string]json.RawMessage
-	if len(raw) > 131072 || json.Unmarshal(raw, &args) != nil || args == nil {
-		return d.scopeTool(ctx, name, raw, speed, scope, shot, stream)
-	}
-	for _, k := range []string{"wait_ms", "settle_ms", "ready_when", "expect", "watch_region", "image_on_timeout"} {
+// The timeout image option controls which pixels to return, not how long
+// to wait. Keep explicit deadlines and all readiness checks intact.
+func rapidChangeWait(args map[string]json.RawMessage) bool {
+	for _, k := range []string{"ready_when", "expect", "watch_region"} {
 		if _, explicit := args[k]; explicit {
-			return d.scopeTool(ctx, name, raw, speed, scope, shot, stream)
+			return false
 		}
 	}
 	if wait, ok := args["wait_for"]; ok && string(wait) != `"change"` {
-		return d.scopeTool(ctx, name, raw, speed, scope, shot, stream)
+		return false
 	}
-	args["wait_ms"], _ = json.Marshal(min(500, max(100, d.svc.Config.TimeoutMS-500)))
+	if ms, ok := args["wait_ms"]; ok && string(ms) != "0" {
+		return false
+	}
+	settle := string(args["settle_ms"])
+	return settle == "" || settle == "0" || settle == "100"
+}
+
+// Only an ordinary, standalone Live action can use the shorter wait. Local
+// sequences must still see a stable transition before posting another batch.
+func (d *Desktop) panelTool(ctx context.Context, name string, raw json.RawMessage, call panelCall) toolReply {
+	if name != "desktop_act" || !call.quick || call.speed != "rapid" || (call.scope != "" && call.scope != "desktop") {
+		return d.scopeTool(ctx, name, raw, call)
+	}
+	var args map[string]json.RawMessage
+	if len(raw) > 131072 || json.Unmarshal(raw, &args) != nil || args == nil {
+		return d.scopeTool(ctx, name, raw, call)
+	}
+	if !rapidChangeWait(args) {
+		return d.scopeTool(ctx, name, raw, call)
+	}
+	args["wait_ms"], _ = json.Marshal(min(380, max(100, d.svc.Config.TimeoutMS-500)))
+	if string(args["settle_ms"]) == "0" {
+		delete(args, "settle_ms")
+	}
 	request, err := json.Marshal(args)
 	if err != nil {
 		return message(false, "Invalid action arguments")
 	}
-	r := d.scopeTool(ctx, name, request, speed, scope, shot, stream)
-	if !r.Success || r.hasImage() || ctx.Err() != nil || len(r.Items) != 1 {
+	r := d.scopeTool(ctx, name, request, call)
+	if !r.Success || r.hasImage() || ctx.Err() != nil || len(r.Items) != 1 || args["image_on_timeout"] != nil {
 		return r
 	}
 	var meta struct {
@@ -155,7 +177,7 @@ func (d *Desktop) panelTool(ctx context.Context, name string, raw json.RawMessag
 		return r
 	}
 	pinned, _ := json.Marshal(object{"window_id": meta.Window})
-	fresh := d.call(check, "desktop_observe", pinned, speed)
+	fresh := d.call(check, "desktop_observe", pinned, call.speed)
 	view := fresh.initialImage()
 	if len(view) == 2 && d.svc.LiveRefreshWindow(check, *previous) == meta.Window && check.Err() == nil {
 		r.imageKey = fresh.imageKey
@@ -210,7 +232,7 @@ func (r toolReply) hasImage() bool {
 // An action or observation may already include a fresh, actionable image.
 // Never replace it with a read-only overview or send two different views.
 func (f *frameRequest) attach(ctx context.Context, d *Desktop, r *toolReply) {
-	if f == nil || !r.Success || r.hasImage() || !d.svc.Config.Images || ctx.Err() != nil || time.Now().Before(f.earliest) {
+	if f == nil || !r.Success || r.skipPassive || r.hasImage() || !d.svc.Config.Images || ctx.Err() != nil || time.Now().Before(f.earliest) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, 600*time.Millisecond)

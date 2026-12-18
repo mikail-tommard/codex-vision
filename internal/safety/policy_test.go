@@ -485,7 +485,7 @@ func (d *signedCloneDesktop) MatchesWindowProcess(ctx context.Context, w platfor
 }
 func TestSignedCloneRequiresNativeIdentityAndConfiguredApplication(t *testing.T) {
 	for _, kind := range []string{"verified", "bad_signature", "not_configured", "observe", "stopped"} {
-		for _, tool := range []string{"window_focus", "keyboard_type"} {
+		for _, tool := range []string{"window_focus", "keyboard_type", "mouse_scroll", "mouse_click"} {
 			t.Run(kind+"/"+tool, func(t *testing.T) {
 				c, _, l := setup(t)
 				c.Allow = []string{tool}

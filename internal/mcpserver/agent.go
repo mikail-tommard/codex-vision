@@ -82,9 +82,13 @@ func sameAgentWindow(a, b platform.Window) bool {
 }
 
 func (v *Service) agentWindow(ctx context.Context, id string) (w platform.Window, err error) {
+	return v.readAgentWindow(ctx, id, v.Desktop.Active)
+}
+
+func (v *Service) readAgentWindow(ctx context.Context, id string, read func(context.Context) (platform.Window, error)) (w platform.Window, err error) {
 	err = v.withLocalRead(ctx, func() error {
 		var e error
-		w, e = v.Desktop.Active(ctx)
+		w, e = read(ctx)
 		if e == nil && id != "" && w.ID != id {
 			e = fmt.Errorf("expected foreground window %s; stop input", id)
 		}
@@ -121,7 +125,7 @@ func (v *Service) desktopObserve(ctx context.Context, a DesktopObserveArgs) (*mc
 	if len(a.Labels) > 0 && !a.IncludeFields {
 		return nil, fmt.Errorf("labels requires include_fields=true")
 	}
-	w, err := v.agentWindow(ctx, a.WindowID)
+	w, err := v.readAgentWindow(ctx, a.WindowID, v.observationForeground)
 	if err != nil {
 		return nil, err
 	}

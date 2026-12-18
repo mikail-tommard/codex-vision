@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -49,7 +50,7 @@ func (s *Service) liveShortcut(ctx context.Context, kind, label, speed string, c
 		return empty, err
 	}
 	w, err := s.agentWindow(ctx, "")
-	if err != nil || !w.Bounds.Valid() {
+	if err != nil || !w.Bounds.Valid() || w.ID == "" {
 		return empty, errors.New("no foreground window")
 	}
 	target := w.Bounds
@@ -123,6 +124,18 @@ func (s *Service) liveShortcut(ctx context.Context, kind, label, speed string, c
 			a.Count = 1
 		}
 	case "up", "down":
+		// In Apple Terminal a wheel event targets the pointer, which can
+		// still be over the panel. Page keys go to the focused terminal.
+		// Require both grants and use the normal keyboard approval path.
+		if w.Process == "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal" &&
+			s.Config.LocalApproval && slices.Contains(s.Config.Allow, "mouse_scroll") && slices.Contains(s.Config.Allow, "keyboard_press") {
+			a.Tool = "keyboard_press"
+			a.Keys = []string{"PAGEUP"}
+			if kind == "down" {
+				a.Keys[0] = "PAGEDOWN"
+			}
+			break
+		}
 		a.Tool = "mouse_scroll"
 		a.Delta = 360
 		if kind == "down" {

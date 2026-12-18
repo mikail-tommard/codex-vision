@@ -12,6 +12,20 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+func TestScrollFailureReasons(t *testing.T) {
+	for failure, want := range map[string]string{
+		"scroll cursor (50,50) is outside focused window (10,80,40,90)": "scroll_cursor_outside_window",
+		"cursor moved during scroll target check; stop input":           "scroll_cursor_moved",
+		"scroll target not confirmed: Quartz and AX hit-test failed":    "scroll_target_unconfirmed",
+		"requested scroll window is not the focused window":             "scroll_target_unconfirmed",
+		"no accessible focused window (native error -25212)":            "active_window_unavailable",
+	} {
+		if got := diagnosticReason(failure); got != want {
+			t.Errorf("%s: got %s, expected %s", failure, got, want)
+		}
+	}
+}
+
 func TestRecentDiagnosticsAreBoundedAndContentFree(t *testing.T) {
 	var metrics usageMetrics
 	out := fail(fmt.Errorf("cannot read focused application (native error -25204); secret-page-text"))

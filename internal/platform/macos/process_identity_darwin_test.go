@@ -8,8 +8,43 @@ import (
 	"example.com/codex-vision/internal/platform"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestNativeChromeClonePathStillRequiresObservedPID(t *testing.T) {
+	// Foundation can display /private/var/folders as /var/folders.
+	// A valid clone path must reach the native PID check, which must
+	// reject this test process because it is not Chrome.
+	const installed = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(root, "/private/var/folders/") {
+		t.Skip("requires a macOS per-user temp directory")
+	}
+	// Foundation only strips the prefix if the file actually exists.
+	clone := filepath.Join(root, "com.google.Chrome.code_sign_clone/code_sign_clone.example/Google Chrome.app.bundle/Contents/MacOS/Google Chrome")
+	if err := os.MkdirAll(filepath.Dir(clone), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(clone, []byte("not Chrome"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := New()
+	d.readWindows = func(context.Context, bool) ([]nativeWindow, error) {
+		return []nativeWindow{{NativeID: 42, PID: os.Getpid(), Process: clone}}, nil
+	}
+	w, err := d.Active(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err := d.MatchesWindowProcess(t.Context(), w, installed)
+	if ok || err == nil || !strings.Contains(err.Error(), "running executable path changed") {
+		t.Fatalf("clone must pass path validation and fail PID verification: %v, %v", ok, err)
+	}
+}
 
 func TestSignedCloneVerificationUsesObservedPIDAndRawPath(t *testing.T) {
 	const installed = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"

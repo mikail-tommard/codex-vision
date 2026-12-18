@@ -11,13 +11,14 @@ let voice = Voice()
 var stream: SpeechStream?
 var rate = 0.0
 var phrases = [String]()
+var standbyEvents = [VoiceActivation.Event]()
 var preview = ""
 voice.onText = { preview = $0 }
 voice.onPhrase = { phrases.append($0) }
 voice.onStop = { phrases.append("стоп") }
 
 for name in ["center", "button", "scroll", "stop", "figma", "figma-slow", "figma-more", "film", "subtitles",
-             "mic-toggle", "mic-on", "mic-off"] {
+             "mic-toggle", "mic-on", "mic-off", "mic-full-stop", "mic-mention"] {
     let source = try AVAudioFile(forReading: samples.appendingPathComponent(name + ".aiff"))
     if stream == nil {
         rate = source.processingFormat.sampleRate
@@ -27,7 +28,10 @@ for name in ["center", "button", "scroll", "stop", "figma", "figma-slow", "figma
     let buf = AVAudioPCMBuffer(pcmFormat: source.processingFormat, frameCapacity: 1024)!
     let started = ProcessInfo.processInfo.systemUptime
     func feed(_ pcm: [Int16], level: CGFloat) throws {
-        if let update = try stream!.process(pcm, level: level, command: true) { voice.receiveOffline(update) }
+        if let update = try stream!.process(pcm, level: level, command: true) {
+            if let event = VoiceActivation.event(update) { standbyEvents.append(event) }
+            voice.receiveOffline(update)
+        }
     }
     while source.framePosition < source.length {
         try source.read(into: buf)
@@ -41,14 +45,16 @@ for name in ["center", "button", "scroll", "stop", "figma", "figma-slow", "figma
     let seconds = ProcessInfo.processInfo.systemUptime - started
     print("\(name), \(Double(source.length)/rate)s audio in \(seconds)s, \(phrases.last ?? "empty")")
 }
-guard phrases.count == 12, phrases[0].hasPrefix("покажи центр"), phrases[0].hasSuffix("окна"),
+guard phrases.count == 14, phrases[0].hasPrefix("покажи центр"), phrases[0].hasSuffix("окна"),
       phrases[1] == "покажи кнопку поиск", phrases[2] == "прокрути вниз",
       phrases[3] == "стоп", phrases[4] == "перейди на Figma", phrases[5] == phrases[4],
       phrases[6].hasPrefix("перейди на Figma "), phrases[6].hasSuffix("покажи слои"),
       phrases[7] == "перейди к фильму", phrases[8] == "добавь субтитры к фильму",
       MicrophoneCommand.parse(phrases[9]) == .toggle,
       MicrophoneCommand.parse(phrases[10]) == .enable,
-      MicrophoneCommand.parse(phrases[11]) == .disable
+      MicrophoneCommand.parse(phrases[11]) == .disable,
+      MicrophoneCommand.parse(phrases[12]) == .fullStop, MicrophoneCommand.parse(phrases[13]) == nil,
+      standbyEvents == [.stop, .resume, .stop]
 else { fputs("Unexpected speech decoding \(phrases)\n", stderr); exit(1) }
 
 func checkCommand(_ input: String, _ expected: String) {
@@ -107,7 +113,8 @@ print("Russian offline speech fixture passed")
 func testMicrophoneRestarts() throws {
     let decoder = MicrophoneDecoder()
     var previous: SpeechStream?
-    let names = ["screen-query", "button", "center", "screen-query", "page-twice", "tab-three"]
+    let names = ["screen-query", "button", "center", "screen-query", "page-twice", "tab-three",
+                 "mic-on", "mic-off", "mic-on"]
     for (index, name) in names.enumerated() {
         let token = index + 1
         let source = try AVAudioFile(forReading: samples.appendingPathComponent(name + ".aiff"))
@@ -152,6 +159,8 @@ func testMicrophoneRestarts() throws {
               (name == "button" && completed[0] == "покажи кнопку поиск") ||
               (name == "page-twice" && completed[0] == "прокрути страницу вниз два раза") ||
               (name == "tab-three" && completed[0] == "нажми клавишу табуляции три раза") ||
+              (name == "mic-on" && VoiceActivation.event(.init(text: completed[0], complete: true)) == .resume) ||
+              (name == "mic-off" && MicrophoneCommand.parse(completed[0]) == .disable) ||
               (name == "center" && completed[0].hasPrefix("покажи центр") && completed[0].hasSuffix("окна")) else {
             fatalError("unexpected restart result \(completed)")
         }

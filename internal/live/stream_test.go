@@ -119,6 +119,114 @@ func TestReadOnlyFocusFallback(t *testing.T) {
 	}
 }
 
+func TestFirstMissingForegroundKeepsRequestedFocusAvailable(t *testing.T) {
+	for _, tc := range []struct {
+		name, scope, id    string
+		first, grant, hint bool
+	}{
+		{"foreground", "", "", true, true, true},
+		{"shared desktop", "desktop", "", true, true, true},
+		{"no grant", "desktop", "", true, false, false},
+		{"later call", "desktop", "", false, true, false},
+		{"pinned", "code", "", true, true, false},
+		{"specific target", "desktop", "code", true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, f := streamDesktop(t)
+			if tc.grant {
+				cfg := d.svc.Config
+				// Focus is independent of permission for clicks or typing.
+				cfg.Allow = []string{"window_focus"}
+				cfg.LocalApproval = false
+				withFocus, err := Connect(t.Context(), cfg, f, d.svc.Log)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(withFocus.Close)
+				d = withFocus
+			}
+			call := panelCall{speed: "rapid", scope: tc.scope, first: tc.first}
+			args := raw(object{})
+			if tc.id != "" {
+				args = raw(object{"window_id": tc.id})
+			}
+			result := d.panelTool(t.Context(), "desktop_observe", args, call)
+			hint := result.Items[0]["text"].(string)
+			if strings.Contains(hint, "call window_focus once") != tc.hint ||
+				result.Success != (tc.scope != "") || len(f.Actions) != 0 {
+				t.Fatal("wrong advice or unsolicited input", hint)
+			}
+			if tc.scope == "" && (f.displays != 0 || f.calls != 0) ||
+				tc.scope != "" && (result.Snapshot == nil || !strings.Contains(hint, "read_only")) {
+				t.Fatal("fallback changed sharing scope")
+			}
+			if tc.hint {
+				// A second consecutive failure latches the server's recovery
+				// guard even if the next request starts a new turn.
+				blocked := d.panelTool(t.Context(), "desktop_observe", args, call)
+				if strings.Contains(blocked.Items[0]["text"].(string), "call window_focus once") || len(f.Actions) != 0 {
+					t.Fatal("offered a switch during focus recovery")
+				}
+			}
+		})
+	}
+}
+
+type focusableStreamDesk struct{ *streamDesk }
+
+func (f *focusableStreamDesk) Execute(ctx context.Context, action platform.Action) error {
+	if err := f.Desktop.Execute(ctx, action); err != nil {
+		return err
+	}
+	if action.Tool == "window_focus" && action.WindowID == "mock-window" {
+		f.focused.Store(true)
+	}
+	return nil
+}
+
+func TestLiveFocusFromInventoryAfterMissingForeground(t *testing.T) {
+	base, screen := streamDesktop(t)
+	cfg := base.svc.Config
+	cfg.Allow = append(cfg.Allow, "window_focus")
+	d, err := Connect(t.Context(), cfg, &focusableStreamDesk{screen}, base.svc.Log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Close)
+	p := dialogue(t, d)
+	p.commands <- command{Type: "live_start", Scope: "desktop"}
+	p.ticks <- time.Now()
+	p.wait(t, "live_ready")
+	p.commands <- command{Type: "submit", Text: "Верни фокус в mock", Scope: "desktop", Live: true, Quick: true, Speed: "rapid"}
+	input := p.accept(t, "thread", "switch")
+	if len(input) != 3 || !strings.Contains(input[0]["text"].(string), "mock-window") {
+		t.Fatal("expected inventory only, without an active input view")
+	}
+	invoke := func(id, tool string, args object) toolReply {
+		t.Helper()
+		p.in <- packet{ID: raw(id), Method: "item/tool/call", Params: raw(object{
+			"threadId": "thread", "turnId": "switch", "callId": id, "tool": tool, "arguments": args,
+		})}
+		return next(t, p.out)["result"].(toolReply)
+	}
+	first := invoke("read", "desktop_observe", object{})
+	if !strings.Contains(first.Items[0]["text"].(string), "call window_focus once") || len(screen.Actions) != 0 {
+		t.Fatal("initial read lost focus path or attempted input")
+	}
+	focused := invoke("focus", "window_focus", object{"window_id": "mock-window"})
+	if !focused.Success || !focused.hasImage() || len(screen.Actions) != 1 || screen.Actions[0].Tool != "window_focus" ||
+		!strings.Contains(focused.Items[1]["text"].(string), "window_id=mock-window") {
+		t.Fatal("missing verified foreground view after a requested switch", focused.Items[0])
+	}
+	screen.focused.Store(false)
+	lost := invoke("lost", "desktop_observe", object{})
+	if strings.Contains(lost.Items[0]["text"].(string), "call window_focus once") || len(screen.Actions) != 1 {
+		t.Fatal("suggested stealing focus back after a switch")
+	}
+	p.complete("thread", "switch", "ответ", 3000)
+	p.wait(t, "done")
+}
+
 func TestFocusLossWithActiveStream(t *testing.T) {
 	d, f := streamDesktop(t)
 	ctx := t.Context()
@@ -128,7 +236,7 @@ func TestFocusLossWithActiveStream(t *testing.T) {
 	}
 	defer st.Close()
 	fromStream := func() toolReply {
-		return d.scopeTool(ctx, "desktop_observe", raw(object{}), "fast", "desktop", nil, st)
+		return d.scopeTool(ctx, "desktop_observe", raw(object{}), panelCall{speed: "fast", scope: "desktop", stream: st})
 	}
 	f.focused.Store(true)
 	if !fromStream().Success || d.svc.Observer.Status().State != "running" {
@@ -141,7 +249,7 @@ func TestFocusLossWithActiveStream(t *testing.T) {
 		t.Fatal("failed to invalidate old view or use live frame", r.Items[0])
 	}
 	args := raw(object{"view_id": r.Snapshot.ID, "steps": []object{{"action": "click", "x": 100, "y": 100}}})
-	if d.scopeTool(ctx, "desktop_act", args, "rapid", "desktop", r.Snapshot, st).Success || len(f.Actions) != 0 {
+	if d.scopeTool(ctx, "desktop_act", args, panelCall{speed: "rapid", scope: "desktop", shot: r.Snapshot, stream: st}).Success || len(f.Actions) != 0 {
 		t.Fatal("live frame authorized input")
 	}
 	if second := fromStream(); !second.Success || second.Snapshot == nil || second.Snapshot.Sequence != 1 {

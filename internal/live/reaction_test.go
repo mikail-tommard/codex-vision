@@ -79,7 +79,7 @@ func TestPanelEditLatency(t *testing.T) {
 			d, e, v := setupTextEditor(t, tc.size, editFrameDivisor)
 			args := raw(object{"view_id": v, "steps": []object{{"action": "type", "text": "x"}}})
 			start := time.Now()
-			r := d.panelTool(t.Context(), "desktop_act", args, "rapid", "", nil, nil, true)
+			r := d.panelTool(t.Context(), "desktop_act", args, panelCall{speed: "rapid", quick: true})
 			var meta struct {
 				Interaction observation.ActionWaitResult `json:"interaction"`
 				View        struct {
@@ -90,7 +90,10 @@ func TestPanelEditLatency(t *testing.T) {
 				t.Fatal("bad edit", r.Success, len(e.Actions))
 			}
 			a := meta.Interaction
-			t.Logf("%dx%d input to panel result %v, baseline %dms, wait %dms, timed_out=%v, image=%v", e.bounds.Width, e.bounds.Height, time.Since(start).Round(time.Millisecond), a.Timings.BaselineMS, a.Timings.WaitMS, a.TimedOut, r.hasImage())
+			t.Logf("%dx%d input to panel result %v, timed_out=%v, image=%v", e.bounds.Width, e.bounds.Height, time.Since(start).Round(time.Millisecond), a.TimedOut, r.hasImage())
+			if strings.Contains(r.Items[0]["text"].(string), `"timings":`) || strings.Contains(r.Items[0]["text"].(string), `"observation":`) {
+				t.Fatal("local sampling data leaked into model input")
+			}
 			if !a.Posted || a.RetryAction || a.ResponseVerified || a.TimedOut != (tc.size < 100) {
 				t.Fatal(a)
 			}
@@ -131,7 +134,7 @@ func TestPanelTimeoutGuards(t *testing.T) {
 			defer cancel()
 			result := make(chan toolReply, 1)
 			go func() {
-				result <- d.panelTool(ctx, "desktop_act", raw(args), "rapid", "", nil, nil, mode != "disabled")
+				result <- d.panelTool(ctx, "desktop_act", raw(args), panelCall{speed: "rapid", quick: mode != "disabled"})
 			}()
 			next(t, e.posted)
 			switch mode {
@@ -143,6 +146,13 @@ func TestPanelTimeoutGuards(t *testing.T) {
 				cancel()
 			}
 			r := next(t, result)
+			if mode == "optout" {
+				f := &frameRequest{scope: "desktop"}
+				f.attach(ctx, d, &r)
+				if !r.skipPassive || r.sampled || r.hasImage() {
+					t.Fatal("sent a full desktop overview after a timeout with images disabled")
+				}
+			}
 			if r.hasImage() || len(e.Actions) != 1 || r.Success != (mode != "focus" && mode != "cancel") {
 				t.Fatal("unsafe or unexpected outcome", r.Success, len(e.Actions))
 			}
@@ -153,7 +163,7 @@ func TestPanelTimeoutGuards(t *testing.T) {
 func TestRepeatedPanelObservation(t *testing.T) {
 	d, e, v := setupTextEditor(t, 12, editFrameDivisor)
 	task := turn{quick: true}
-	edit := d.panelTool(t.Context(), "desktop_act", raw(object{"view_id": v, "steps": []object{{"action": "type", "text": "x"}}}), "rapid", "", nil, nil, true)
+	edit := d.panelTool(t.Context(), "desktop_act", raw(object{"view_id": v, "steps": []object{{"action": "type", "text": "x"}}}), panelCall{speed: "rapid", quick: true})
 	task.compactObservation(&edit)
 	if !edit.hasImage() || edit.imageKey == ([32]byte{}) {
 		t.Fatal("missing separate post-action image")

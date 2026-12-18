@@ -166,6 +166,11 @@ final class VisionPanel: FloatingPanel, NSTextFieldDelegate {
     }
     var busy = false { didSet { render() } }
     var takingNotes = false { didSet { render() } }
+    var preparingVoice = false { didSet { render() } }
+    var waitingForVoice = false { didSet { render() } }
+    private let wakePhrase = "«Включи микрофон»"
+    private var wakeHint: String { playback == .off ? "Жду " + wakePhrase : wakePhrase }
+    private var showCompactMic: Bool { listening || preparingVoice || live != .off }
     var listening = false {
         didSet {
             if listening && !oldValue { releaseFocus() }
@@ -312,11 +317,12 @@ final class VisionPanel: FloatingPanel, NSTextFieldDelegate {
 
     private func layoutInput() {
         inputStrip.isHidden = !folded
-        compactStatus.isHidden = !folded || !busy || status.isEmpty || status == "✓"
+        let showProgress = busy && !status.isEmpty && status != "✓"
+        compactStatus.isHidden = !folded || (!preparingVoice && !waitingForVoice && !showProgress)
         if folded {
             // The mic, audio and LIVE buttons stay available independently
             // of the hover target. Dictated text lives in its own overlay.
-            let controls = [listening ? speechButton : nil, busy ? actionButton : nil,
+            let controls = [showCompactMic ? speechButton : nil, busy ? actionButton : nil,
                             playback != .off ? audioButton : nil, live != .off ? liveButton : nil].compactMap { $0 }
             let active = !controls.isEmpty || status == "✓"
             let height: CGFloat = active ? 32 : 16
@@ -327,12 +333,20 @@ final class VisionPanel: FloatingPanel, NSTextFieldDelegate {
                 x += 20
             }
             if !compactStatus.isHidden {
-                compactStatus.stringValue = status
+                compactStatus.stringValue = preparingVoice ? "Включаю…" : (showProgress ? status : wakeHint)
                 compactStatus.sizeToFit()
+                let reserved = controls.reduce(x + 7) { $0 + $1.frame.width + 2 }
+                if compactStatus.frame.width + reserved > Self.inputSize.width {
+                    if waitingForVoice && !showProgress {
+                        compactStatus.stringValue = wakePhrase
+                        compactStatus.sizeToFit()
+                    }
+                    compactStatus.frame.size.width = min(compactStatus.frame.width, Self.inputSize.width - reserved)
+                }
                 compactStatus.setFrameOrigin(NSPoint(x: x, y: ((height - compactStatus.frame.height) / 2).rounded()))
                 x += compactStatus.frame.width + 4
             }
-            if status == "✓" {
+            if status == "✓" && compactStatus.isHidden {
                 completion.setFrameOrigin(NSPoint(x: x, y: 8))
                 x += 20
             }
@@ -422,6 +436,10 @@ final class VisionPanel: FloatingPanel, NSTextFieldDelegate {
     }
 
     private func updateTranscript() {
+        if waitingForVoice {
+            transcript.stringValue = wakeHint
+            return
+        }
         let listeningStatus = busy && !status.isEmpty ? status : "Слушаю…"
         transcript.stringValue = dictating ? "Диктовка" : (spokenText.isEmpty ? listeningStatus : spokenText)
     }
@@ -456,10 +474,13 @@ final class VisionPanel: FloatingPanel, NSTextFieldDelegate {
         }
         let width = Self.inputSize.width - (sound ? 200 : (streaming ? 170 : 110))
         field.frame.size.width = width
-        transcript.frame.size.width = width
+        transcript.font = waitingForVoice ? .systemFont(ofSize: 12, weight: .medium) : field.font
+        transcript.frame.origin.x = waitingForVoice ? 14 : field.frame.minX
+        transcript.frame.size.width = waitingForVoice ? width + 26 : width
         let empty = field.stringValue.isEmpty
         let base = scopeTitle.isEmpty ? (guide ? "Что показать на экране?" : "Управлять компьютером") : scopeTitle
-        let placeholder = !status.isEmpty ? status : busy ? "" : (sound ? (takingNotes ? "Веду заметки" : "Экран и звук") : base)
+        let placeholder = preparingVoice ? "Включаю микрофон…" :
+            (!status.isEmpty ? status : busy ? "" : (sound ? (takingNotes ? "Веду заметки" : "Экран и звук") : base))
         field.placeholderAttributedString = NSAttributedString(string: placeholder, attributes: [
             .foregroundColor: Paint.ink.withAlphaComponent(0.68), .font: NSFont.systemFont(ofSize: 14.5, weight: .medium)
         ])
@@ -467,18 +488,25 @@ final class VisionPanel: FloatingPanel, NSTextFieldDelegate {
         menuButton.toolTip = scopeTitle.isEmpty ? "Режим и настройки" : "Область обзора · " + scopeTitle
         menuButton.setAccessibilityLabel(menuButton.toolTip)
         menuButton.contentTintColor = Paint.blue
-        completion.isHidden = !folded || status != "✓"
+        completion.isHidden = !folded || status != "✓" || !compactStatus.isHidden
         menuButton.isHidden = folded || busy || (listening && !dictating)
-        wave.isHidden = folded || !listening || dictating
+        wave.isHidden = folded || !listening || dictating || waitingForVoice
         field.isHidden = folded || listening
         transcript.isHidden = folded || !listening
-        speechButton.isHidden = folded && !listening
+        speechButton.isHidden = folded && !showCompactMic
         actionButton.isHidden = folded && !busy
         if busy && !listening { activity.startAnimation(nil) } else { activity.stopAnimation(nil) }
-        speechButton.image = symbol(listening ? "mic.fill" : "mic", 16)
-        speechButton.toolTip = dictating ? "Остановить диктовку" : (listening ? "Выключить микрофон  ⌘D" : "Включить или выключить микрофон  ⌘D")
+        speechButton.image = symbol(listening ? "mic.fill" : (preparingVoice ? "mic" : "mic.slash"), 16)
+        if waitingForVoice {
+            speechButton.toolTip = "Микрофон включён и ждёт фразу «Включи микрофон». Нажмите для полного отключения."
+        } else if preparingVoice {
+            speechButton.toolTip = "Отменить включение микрофона"
+        } else {
+            speechButton.toolTip = dictating ? "Остановить диктовку" : (listening ? "Выключить микрофон  ⌘D" : "Включить микрофон  ⌘D")
+        }
         speechButton.setAccessibilityLabel(speechButton.toolTip)
-        speechButton.contentTintColor = dictating || (folded && listening) ? .systemRed : (listening ? Paint.blue : Paint.ink)
+        speechButton.contentTintColor = preparingVoice || waitingForVoice ? .systemOrange :
+            (dictating || (folded && listening) ? .systemRed : (listening ? Paint.blue : Paint.ink))
         let stop = busy || listening
         actionButton.image = symbol(stop ? "stop.circle.fill" : (empty ? "xmark" : "arrow.up.circle.fill"),
                                     stop || !empty ? 21 : 11, .semibold)

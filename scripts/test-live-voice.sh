@@ -22,6 +22,8 @@ say -v Milena -o "$samples/subtitles.aiff" 'Добавь субтитры к ф�
 say -v Milena -o "$samples/mic-toggle.aiff" 'Микрофон'
 say -v Milena -o "$samples/mic-on.aiff" 'Включи микрофон'
 say -v Milena -o "$samples/mic-off.aiff" 'Выключи микрофон'
+say -v Milena -o "$samples/mic-full-stop.aiff" 'Выключи микрофон полностью'
+say -v Milena -o "$samples/mic-mention.aiff" 'Он сказал включи микрофон'
 swiftc -O -module-cache-path "$modules" -target "$(uname -m)-apple-macosx13.0" \
     macos/OfflineSpeech.swift macos/Voice.swift macos/Tests/Speech/main.swift -o "$work/vision-speech-test"
 "$work/vision-speech-test" "$app/Contents" "$samples"

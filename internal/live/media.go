@@ -168,7 +168,7 @@ func (l *link) analyze(ctx context.Context, thread, data, kind string) (string, 
 				}
 				if n.Turn.Status != "completed" {
 					if n.Turn.Error != nil {
-						return "", errors.New(responseError(n.Turn.Error.Message))
+						return "", errors.New(n.Turn.Error.description())
 					}
 					return "", errors.New("Codex не завершил анализ")
 				}

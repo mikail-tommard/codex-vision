@@ -22,6 +22,7 @@ func testMicrophoneCommands() {
         ("Микрофон", MicrophoneCommand.toggle), ("  МИКРОФОН! ", .toggle),
         ("Включи   микрофон.", .enable), ("Микрофон, включи", .enable),
         ("Выключи микрофон", .disable), ("Отключи микрофон!", .disable),
+        ("Выключи микрофон полностью", .fullStop),
         ("Microphone", .toggle), ("Turn on the microphone.", .enable), ("Mute microphone", .disable)
     ] {
         expect(MicrophoneCommand.parse(phrase) == expected, "microphone command " + phrase)
@@ -31,6 +32,7 @@ func testMicrophoneCommands() {
         expect(MicrophoneCommand.toggle.enabled(requested: requested) != requested, "microphone toggle")
         expect(MicrophoneCommand.enable.enabled(requested: requested), "enable muted an active microphone")
         expect(!MicrophoneCommand.disable.enabled(requested: requested), "mute opened audio input")
+        expect(!MicrophoneCommand.fullStop.enabled(requested: requested), "full stop opened audio input")
     }
     for phrase in ["Микрофон?", "«Микрофон»", "У меня работает микрофон?", "Не включай микрофон",
                    "Напиши «Включи микрофон»", "Включи микрофон в Zoom", "Выключи микрофон и нажми Enter",
@@ -39,6 +41,26 @@ func testMicrophoneCommands() {
         expect(MicrophoneCommand.parse(phrase) == nil, "unrelated input toggled microphone " + phrase)
     }
     let voice = Voice()
+    expect(voice.activation == .disabled && !voice.requested && !voice.listening, "unexpected startup capture")
+    expect(!voice.pauseForActivation(), "standby enabled without consent")
+    expect(VoiceActivation.waiting.idleLimit(live: false) == 300, "unbounded standby outside LIVE")
+    expect(VoiceActivation.waiting.idleLimit(live: true) == nil, "premature expiry during LIVE")
+    for mode in [VoiceActivation.disabled, .active] {
+        expect(mode.idleLimit(live: true) == 55 && mode.idleLimit(live: false) == 55, "missing command timeout")
+    }
+    for words in ["Включи микрофон", "стоп", "выключи микрофон полностью"] {
+        expect(VoiceActivation.event(.init(text: words, complete: false)) == nil, "partial standby phrase")
+    }
+    for words in ["микрофон", "выключи микрофон", "не включи микрофон", "включи микрофон и нажми Enter",
+                  "он сказал включи микрофон", "что на экране", "покажи центр окна", "включи микрофон?",
+                  "включи микрофон в Zoom", "turn on microphone", ""] {
+        expect(VoiceActivation.event(.init(text: words, complete: true)) == nil, "unrelated standby phrase " + words)
+    }
+    for words in ["включи микрофон", " Включи микрофон! ", "включить микрофон"] {
+        expect(VoiceActivation.event(.init(text: words, complete: true)) == .resume, "missing wake phrase " + words)
+    }
+    expect(VoiceActivation.event(.init(text: "выключи микрофон полностью", complete: true)) == .stop, "missing full stop")
+    expect(VoiceActivation.event(.init(text: "стоп", complete: true)) == .stop, "missing standby stop")
     var commands: [MicrophoneCommand] = []
     voice.onPhrase = { if let mic = MicrophoneCommand.parse($0) { commands.append(mic) } }
     voice.receiveOffline(.init(text: "микрофон", complete: false))
@@ -671,7 +693,28 @@ func testHoverInput() {
     p.live = .running
     p.playback = .listening
     expect(p.folded && !p.liveButton.isHidden && !p.audioButton.isHidden && p.field.isHidden, "hidden stream indicators")
+    expect(!p.speechButton.isHidden && p.speechButton.toolTip?.contains("Включить") == true, "can't restart mic in folded LIVE")
     render(p.contentView!, "input-strip-live")
+    p.preparingVoice = true
+    expect(!p.listening && !p.compactStatus.isHidden && p.speechButton.contentTintColor == .systemOrange,
+           "mic appears ready while starting")
+    p.preparingVoice = false
+    p.waitingForVoice = true
+    p.listening = true
+    p.busy = true
+    render(p.contentView!, "input-strip-voice-standby")
+    expect(p.speechButton.contentTintColor == .systemOrange && p.compactStatus.stringValue.contains("Включи микрофон") &&
+           !p.compactStatus.isHidden, "missing standby indicator")
+    expect(p.contentView!.bounds.contains(p.compactStatus.frame) && !p.compactStatus.frame.intersects(p.speechButton.frame)
+           && p.frame.width <= full.width, "overlapping standby indicator")
+    p.revealInput()
+    expect(!p.isKeyWindow && !p.speechButton.isHidden && !p.liveButton.isHidden, "standby hid controls or stole focus")
+    render(p.contentView!, "voice-standby")
+    p.foldInput()
+    p.waitingForVoice = false
+    p.listening = false
+    p.busy = false
+    expect(p.compactStatus.isHidden, "standby survived full stop")
     p.dictating = true
     p.listening = true
     p.setTranscript("Проверка")
@@ -690,13 +733,20 @@ func testHoverInput() {
     render(p.contentView!, "input-strip-busy")
     let buttons = [handle, p.speechButton, p.actionButton, p.audioButton, p.liveButton]
     let beforeWait = p.frame
-    p.status = "Жду Codex · 48 с"
+    p.status = Event(type: "waiting", count: 143).waitStatus ?? ""
+    expect(p.status == "Жду Codex · 2:23", "wrong wait time")
     expect(!p.compactStatus.isHidden && p.compactStatus.stringValue == p.status &&
            p.contentView!.bounds.contains(p.compactStatus.frame) && p.frame.width <= full.width,
            "missing wait status in compact LIVE mode")
     expect(!buttons.contains { $0.frame.intersects(p.compactStatus.frame) }, "wait status covers controls")
     render(p.contentView!, "input-strip-waiting")
-    p.status = ""
+    p.status = Event(type: "waiting", count: 143, retrying: true).waitStatus ?? ""
+    expect(p.status.contains("повтор") && p.status.contains("2:23") && p.frame.width <= full.width,
+           "missing recovery indication")
+    p.status = Event(type: "waiting", count: 14, retrying: true, forbidden: true).waitStatus ?? ""
+    expect(p.status == "Нет доступа · 403" && p.compactStatus.stringValue == p.status &&
+           p.frame.width <= full.width, "missing access error in LIVE")
+    p.status = Event(type: "waiting", count: 0).waitStatus ?? "missing reset"
     expect(p.compactStatus.isHidden && p.frame == beforeWait, "wait status did not clear on progress")
     for (i,b) in buttons.enumerated() {
         expect(!b.isHidden && p.contentView!.bounds.contains(b.frame), "missing compact control")

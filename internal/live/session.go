@@ -36,12 +36,17 @@ type previewResult struct {
 	marks []mark
 }
 
+const startTimeoutMessage = "Codex не подтвердил запуск задачи за 30 секунд."
+
 type turn struct {
 	history                     *conversation
 	question, answer            string
 	lastProgress                time.Time
 	waitNotice                  int
-	timedOut                    bool
+	longestWait, retries        int
+	retrying                    bool
+	forbidden                   bool
+	startTimedOut               bool
 	connection                  *link
 	resumeWindow                string
 	followWindow                string
@@ -120,6 +125,8 @@ type notice struct {
 	Tool       string          `json:"tool"`
 	Arguments  json.RawMessage `json:"arguments"`
 	Delta      string          `json:"delta"`
+	WillRetry  bool            `json:"willRetry"`
+	Error      *turnError      `json:"error"`
 	ItemID     string          `json:"itemId"`
 	TokenUsage *struct {
 		Last struct {
@@ -127,11 +134,9 @@ type notice struct {
 		} `json:"last"`
 	} `json:"tokenUsage"`
 	Turn struct {
-		ID     string `json:"id"`
-		Status string `json:"status"`
-		Error  *struct {
-			Message string `json:"message"`
-		} `json:"error"`
+		ID     string     `json:"id"`
+		Status string     `json:"status"`
+		Error  *turnError `json:"error"`
 	} `json:"turn"`
 	Item struct {
 		ID     string `json:"id"`
@@ -208,7 +213,7 @@ func (t *turn) interrupt(l *link, thread string) error {
 	_, err := l.request("turn/interrupt", object{"threadId": thread, "turnId": t.id})
 	return err
 }
-func (t *turn) accept(l *link, thread, id string) error {
+func (t *turn) accept(l *link, thread, id string, emit func(object)) error {
 	if id == "" {
 		return errors.New("Пустой идентификатор задачи Codex")
 	}
@@ -219,14 +224,27 @@ func (t *turn) accept(l *link, thread, id string) error {
 		return nil
 	}
 	t.id = id
-	t.lastProgress = time.Now()
 	if !t.stopping.IsZero() {
 		return t.interrupt(l, thread)
 	}
+	t.progressed(time.Now(), emit)
 	return nil
 }
 func (t *turn) correctionsPending() bool {
 	return len(t.steer) != 0 || t.buffered != ""
+}
+
+// Only startup has a deadline. An accepted turn can keep working or waiting
+// for the model until it finishes or is stopped.
+func (t *turn) startupExpired(now time.Time) bool {
+	if t.id != "" {
+		return false
+	}
+	since := t.started
+	if t.startID != "" {
+		since = t.lastProgress
+	}
+	return now.Sub(since) > 30*time.Second
 }
 
 func interact(ctx context.Context, l *link, thread string, d *Desktop, commands <-chan command, emit func(object)) error {
@@ -419,24 +437,29 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 			if !t.stopping.IsZero() {
 				if now.Sub(t.stopping) > 4*time.Second {
 					if reopen != nil && t.job == nil && !t.runningSequence() {
+						reason := "Codex не подтвердил остановку."
+						if t.id == "" && t.startTimedOut {
+							reason = startTimeoutMessage
+						}
 						cleanup()
 						refresh()
-						emit(object{"type": "unresponsive", "text": "Codex не подтвердил остановку. Соединение закрыто. Проверьте результат перед новой командой."})
+						emit(object{"type": "unresponsive", "text": reason + " Соединение закрыто. Проверьте результат перед новой командой."})
 						continue
 					}
 					return errors.New("Остановлено. Подключитесь заново.")
 				}
 				continue
 			}
-			if t.silent(now, emit) || (t.id == "" && t.startID != "" && now.Sub(t.lastProgress) > 30*time.Second) {
-				t.timedOut, history.stale = true, true
-			}
-			if t.timedOut || now.Sub(t.started) > 10*time.Minute || (t.startID == "" && now.Sub(t.started) > 30*time.Second) {
+			if t.startupExpired(now) {
+				if t.startID != "" {
+					t.startTimedOut, history.stale = true, true
+				}
 				if err := stop(); err != nil {
 					return err
 				}
 				continue
 			}
+			t.reportWait(now, emit)
 		case p := <-progress:
 			if active == p.turn && active.runningSequence() && !active.holding && active.stopping.IsZero() {
 				active.progressed(time.Now(), emit)
@@ -549,6 +572,9 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 				resumableWindow = ""
 				if active != nil {
 					active.takeover = c.Type == "takeover"
+					if !active.takeover && (active.waitNotice > 0 || active.retrying) {
+						history.stale = true
+					}
 				}
 				if stream != nil && c.Type == "stop" {
 					closeStream()
@@ -593,7 +619,7 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 						continue
 					}
 					// Cancel any old input immediately, not when the model reads the correction.
-					if active.holding && active.id != "" {
+					if active.id != "" {
 						active.progressed(time.Now(), emit)
 					}
 					active.hold(d)
@@ -756,6 +782,9 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 					continue
 				}
 				if len(input) > 0 {
+					// The initial foreground view is already in this turn. A
+					// subsequent observe still revalidates the window and view ID.
+					active.lastImage = done.result.imageKey
 					active.frames++
 					emit(object{"type": "frame", "count": active.frames})
 				} else if active.pending == "" {
@@ -810,7 +839,7 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 						emit(object{"type": "error", "text": responseError(reason)})
 						continue
 					}
-					if err := active.accept(l, thread, reply.Turn.ID); err != nil {
+					if err := active.accept(l, thread, reply.Turn.ID, emit); err != nil {
 						return err
 					}
 				} else if active.steer[id] {
@@ -931,24 +960,26 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 				t.job = j
 				emit(object{"type": "tool", "name": n.Tool})
 				frame := t.frameForResult()
-				go func(shot *mcpserver.LiveSnapshot) {
-					result := d.panelTool(run, n.Tool, n.Arguments, t.speed, t.scope, shot, t.stream, t.quick)
-					if t.prepareInput && (n.Tool == "window_focus" || n.Tool == "mouse_drag") {
-						d.afterFocus(run, n.Arguments, t.speed, &result)
+				call := panelCall{speed: t.speed, scope: t.scope, shot: t.snapshot, stream: t.stream, quick: t.quick, first: len(t.calls) == 1}
+				prepareInput := t.prepareInput
+				go func() {
+					result := d.panelTool(run, n.Tool, n.Arguments, call)
+					if prepareInput && (n.Tool == "window_focus" || n.Tool == "mouse_drag") {
+						d.afterFocus(run, n.Arguments, call.speed, &result)
 					}
 					frame.attach(run, d, &result)
 					select {
 					case finished <- completion{j, result}:
 					case <-ctx.Done():
 					}
-				}(t.snapshot)
+				}()
 				continue
 			}
 			if active == nil || active.startID == "" || n.Thread != thread {
 				continue
 			}
 			if p.Method == "turn/started" {
-				if err := active.accept(l, thread, n.Turn.ID); err != nil {
+				if err := active.accept(l, thread, n.Turn.ID, emit); err != nil {
 					return err
 				}
 				continue
@@ -961,18 +992,18 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 				state := "done"
 				reason := ""
 				switch {
-				case active.timedOut:
+				case active.startTimedOut:
 					state = "unresponsive"
-					reason = "Codex долго не отвечал. Задача остановлена без повтора. Проверьте результат перед новой командой."
+					reason = startTimeoutMessage + " Задача остановлена без повтора. Проверьте результат перед новой командой."
 				case !active.stopping.IsZero() || n.Turn.Status == "interrupted":
 					state = "stopped"
 				case n.Turn.Status != "completed":
 					history.stale = true
 					state = "error"
-					if n.Turn.Error != nil {
-						reason = n.Turn.Error.Message
+					reason = n.Turn.Error.description()
+					if active.forbidden {
+						reason = accessDenied
 					}
-					reason = responseError(reason)
 				case active.runningSequence():
 					state = "error"
 					reason = "Серия остановлена без проверки результата. Проверьте окно перед продолжением."
@@ -987,6 +1018,7 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 					}
 				}
 				d.svc.Log.Info("panel_turn", "outcome", state, "elapsed_ms", time.Since(active.started).Milliseconds(),
+					"longest_wait_s", active.longestWait, "cli_retries", active.retries,
 					"context_tokens", history.tokens, "images", history.images, "image_bytes", history.bytes, "tools", len(active.calls))
 				// Only an acknowledged model interruption has a previous turn
 				// to reference. Local shortcuts and unstarted requests never do.

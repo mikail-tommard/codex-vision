@@ -135,6 +135,85 @@ func TestLocalNavigation(t *testing.T) {
 	}
 }
 
+type terminalNavigationDesk struct {
+	cardEditor
+	process string
+}
+
+func (d *terminalNavigationDesk) Active(ctx context.Context) (platform.Window, error) {
+	w, err := d.cardEditor.Active(ctx)
+	w.Process, w.Title = d.process, "Terminal — codex"
+	return w, err
+}
+
+func TestExistingScrollInTerminal(t *testing.T) {
+	base, _ := testDesktop(t, true)
+	const terminal = "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
+	for _, mode := range []string{"up", "down", "other_app", "mouse_only", "no_scroll_grant", "no_process_grant", "focus_change"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := base.svc.Config
+			cfg.Images = false
+			cfg.Allow = []string{"mouse_scroll", "keyboard_press"}
+			cfg.AllowedProcesses = []string{terminal, "other.exe"}
+			desk := &terminalNavigationDesk{process: terminal}
+			desk.posted = make(chan time.Time, 3)
+			if mode == "other_app" {
+				desk.process = "other.exe"
+			}
+			if mode == "mouse_only" {
+				cfg.Allow = []string{"mouse_scroll"}
+			}
+			if mode == "no_scroll_grant" {
+				cfg.Allow = []string{"keyboard_press"}
+			}
+			if mode == "no_process_grant" {
+				cfg.AllowedProcesses = []string{"other.exe"}
+			}
+			d, err := Connect(t.Context(), cfg, desk, base.svc.Log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.Close()
+			text := "Прокрути вверх"
+			if mode == "down" {
+				text = "прокрути вниз два раза"
+			} else if mode == "focus_change" {
+				text = "прокрути вверх три раза"
+			}
+			done := make(chan toolReply, 1)
+			go func() { done <- d.quick(t.Context(), parseShortcut(text, true, false), "rapid") }()
+			if mode == "focus_change" {
+				next(t, desk.posted)
+				desk.switched.Store(true)
+			}
+			result := next(t, done)
+			if mode == "no_scroll_grant" || mode == "no_process_grant" {
+				if result.Success || len(desk.Actions) != 0 {
+					t.Fatal("sent input without the required grants")
+				}
+				return
+			}
+			want := 1
+			if mode == "down" {
+				want = 2
+			}
+			if result.Success != (mode != "focus_change") || len(desk.Actions) != want {
+				t.Fatal(mode, result.Success, len(desk.Actions))
+			}
+			for _, a := range desk.Actions {
+				if mode == "other_app" || mode == "mouse_only" {
+					if a.Tool != "mouse_scroll" || a.Delta != 360 {
+						t.Fatal("wheel behavior changed outside the allowed terminal")
+					}
+				} else if a.Tool != "keyboard_press" || a.WindowID != "mock-window" || len(a.Keys) != 1 ||
+					(mode == "down" && a.Keys[0] != "PAGEDOWN") || (mode != "down" && a.Keys[0] != "PAGEUP") {
+					t.Fatal("unexpected input in Terminal", a.Tool, a.Keys)
+				}
+			}
+		})
+	}
+}
+
 func TestLocalAndPrefetch(t *testing.T) {
 	d, s := testDesktop(t, false)
 	ctx, cancel := context.WithCancel(t.Context())

@@ -95,6 +95,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         panel.hoverInput = !settings.bool(forKey: "pinInput")
         speed = settings.string(forKey: "speed") ?? "rapid"
         voice.rapid = speed == "rapid"
+        voice.liveActive = { [weak self] in self?.panel.live == .running }
         quick = !settings.bool(forKey: "disableQuick")
         feed = settings.bool(forKey: "feed")
         voice.language = settings.string(forKey: "language") ?? "ru-RU"
@@ -151,8 +152,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             self?.renderCaptions()
         }
         voice.onPreparing = { [weak self] in
-            self?.panel.listening = true
-            self?.panel.setTranscript("Готовлю диктовку…")
+            guard let self = self else { return }
+            self.cancelPreview()
+            self.panel.listening = false
+            self.panel.waitingForVoice = false
+            self.panel.preparingVoice = true
         }
         voice.onPhrase = { [weak self] text in
             self?.panel.setTranscript("")
@@ -162,9 +166,15 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             } else { self?.submit(text) }
         }
         voice.onListening = { [weak self] listening in
+            self?.panel.preparingVoice = false
+            self?.panel.waitingForVoice = listening && self?.voice.activation == .waiting
             self?.panel.listening = listening
             self?.panel.setTranscript("")
             if !listening { self?.cancelPreview() }
+            if let self, self.panel.waitingForVoice, self.edit == .speech, !self.cancelling {
+                self.customMessage = "Уточнение не закончено. Задача остановлена."
+                self.stop(manual: true, keepMicrophone: true)
+            }
         }
         voice.onProblem = { [weak self] text in
             self?.abandonSpeechEdit(text)
@@ -183,8 +193,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             if self?.panel.isVisible == true { self?.stop() }
         }
         shortcuts.takeover = { [weak self] in
-            self?.takeoverApp = NSWorkspace.shared.frontmostApplication
-            self?.stop(manual: true)
+            guard let self else { return }
+            self.takeoverApp = NSWorkspace.shared.frontmostApplication
+            self.stop(manual: true, keepMicrophone: self.pauseVoiceCommands())
         }
         panel.replyTheme = ReplyTheme(settings: settings)
         let saved = settings.string(forKey: "panelShortcut").flatMap(PanelShortcut.init(stored:))
@@ -302,6 +313,31 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         }
     }
 
+    private let wakeSetting = "localVoiceWake"
+    private let wakeNotice = """
+        С голосовым включением после «Выключи микрофон» или 55 секунд тишины микрофон остаётся включённым. Оранжевый значок означает, что панель ждёт «Включи микрофон» до конца LIVE, без LIVE — до 5 минут.
+
+        В ожидании речь распознаётся только на Mac. Запустить команды голосом может любой человек рядом. Для полного отключения нажмите микрофон или скажите «Выключи микрофон полностью».
+
+        Выбор запомнится для ручных включений. При запуске приложения микрофон выключен.
+        """
+
+    private func microphoneMode() -> Bool? {
+        guard voice.supportsActivation else { return false }
+        if let saved = settings.object(forKey: wakeSetting) as? Bool { return saved }
+        let alert = NSAlert()
+        alert.messageText = "Как возобновлять команды после паузы?"
+        alert.informativeText = wakeNotice
+        alert.addButton(withTitle: "Только вручную")
+        alert.addButton(withTitle: "Включать голосом")
+        alert.addButton(withTitle: "Отмена")
+        let selection = alert.runModal()
+        guard selection == .alertFirstButtonReturn || selection == .alertSecondButtonReturn else { return nil }
+        let enabled = selection == .alertSecondButtonReturn
+        settings.set(enabled, forKey: wakeSetting)
+        return enabled
+    }
+
     private func toggleVoice() {
         // A microphone click is not a request to edit the text field. Making
         // the panel key on mute can hide the real target from Accessibility.
@@ -310,33 +346,76 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             voice.stop()
             abandonSpeechEdit()
         } else {
+            guard let useWake = microphoneMode(), panel.isVisible, !voice.requested else {
+                abandonSpeechEdit()
+                return
+            }
             panel.clearMessage()
             if !session.connected { session.start(guide: guide) }
-            voice.start()
+            if useWake { voice.startVoiceActivation(waiting: false) }
+            else { voice.start() }
         }
     }
 
     private func handleMicrophone(_ command: MicrophoneCommand) {
+        // A typed wake command must also leave standby. In standby the
+        // microphone is open, but ordinary commands are still blocked.
+        if command == .enable && voice.activation == .waiting {
+            voice.startVoiceActivation(waiting: false)
+            return
+        }
         let enabled = command.enabled(requested: voice.requested)
+        if !enabled && command != .fullStop && voice.pauseForActivation() {
+            if holding {
+                customMessage = "Задача остановлена. Микрофон ждёт фразу «Включи микрофон»."
+                stop(manual: true, keepMicrophone: true)
+            }
+            return
+        }
         if holding {
-            // A partial edit may already have cancelled a Mac action. Never
-            // resume that input on mute. On activation wait for spoken edits.
-            if !enabled {
-                customMessage = "Микрофон выключен. Прерванная задача остановлена."
-                stop(manual: true)
+            // A completed voice command is not another pending clarification.
+            // Close the interrupted task without reissuing any Mac input.
+            if !enabled || (edit == .speech && voice.requested) {
+                customMessage = enabled ? "Микрофон включён. Прерванная задача остановлена."
+                                        : "Микрофон выключен. Прерванная задача остановлена."
+                stop(manual: true, keepMicrophone: enabled)
                 return
             }
+            // A typed activation during an edit switches to spoken input.
             edit = .speech
         }
         if enabled != voice.requested { toggleVoice() }
-        else if !enabled && !panel.busy { panel.display("Микрофон уже выключен.") }
+        else if !panel.busy && !panel.preparingVoice {
+            panel.display(enabled ? "Микрофон уже включён." : "Микрофон уже выключен.")
+        }
+    }
+
+    private func toggleVoiceActivation() {
+        if settings.bool(forKey: wakeSetting) {
+            settings.set(false, forKey: wakeSetting)
+            if voice.activation != .disabled { voice.stop() }
+            abandonSpeechEdit()
+            return
+        }
+        guard !panel.busy, !voice.dictating, !panel.preparingVoice, voice.supportsActivation else { return }
+        guard approve("Включить голосовое ожидание?", wakeNotice, action: "Включить ожидание") else { return }
+        guard !panel.busy, !voice.dictating, !panel.preparingVoice else { return }
+        settings.set(true, forKey: wakeSetting)
+        if !panel.isVisible { panel.show() }
+        panel.releaseFocus()
+        voice.startVoiceActivation()
     }
 
     private func abandonSpeechEdit(_ message: String = "Уточнение не закончено. Я остановился. Проверьте окно и повторите команду.") {
         // Never resume an interrupted input action on a discarded fragment.
         guard edit == .speech, !cancelling else { return }
         customMessage = message
-        stop(manual: true)
+        stop(manual: true, keepMicrophone: pauseVoiceCommands())
+    }
+
+    private func pauseVoiceCommands() -> Bool {
+        if voice.activation == .active { voice.pauseForActivation() }
+        return voice.activation == .waiting && voice.requested
     }
 
     private func holdForEdit(_ source: Edit = .typing) {
@@ -357,6 +436,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         permissionCheck?.invalidate()
         let draft = draftIntent
         cancelPreview()
+        if cancelling && MicrophoneCommand.parse(text) == .fullStop {
+            voice.stop()
+            return
+        }
         guard !cancelling else { warning("Остановка ещё выполняется. Дождитесь её завершения."); return }
         guard text.utf8.count <= 32768 else { warning("Слишком длинная команда. Сократите текст."); return }
         if Voice.isStop(text) { stop(); return }
@@ -447,10 +530,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                        panel: captionState, preferences: preferences, resume: resume)
     }
 
-    private func stop(manual: Bool = false) {
+    private func stop(manual: Bool = false, keepMicrophone: Bool = false) {
         if panel.live != .off && !manual { endLive(); return }
         cancelPreview()
-        if voice.requested { voice.stop() }
+        if voice.requested && !keepMicrophone { voice.stop() }
         overlay.clear()
         overlay.follow(false)
         shortcuts.watching = false
@@ -505,6 +588,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         case "live_ready":
             guard panel.live == .starting, panel.isVisible else { endLive(silent: true); return }
             panel.live = .running
+            voice.enteredLive()
             panel.status = ""
             if panel.playback == .starting { startPlayback() }
             else { resumeWaitingCommand() }
@@ -541,8 +625,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         case "working", "steering":
             if !holding { panel.status = "" }
         case "waiting":
-            guard panel.busy, !holding, let seconds = e.count else { return }
-            panel.status = seconds > 0 ? "Жду Codex · \(seconds) с" : ""
+            guard panel.busy, !holding, let status = e.waitStatus else { return }
+            panel.status = status
         case "frame":
             let progress = panel.live == .running ? "Кадр · \(e.count ?? 0)" :
                 (feed ? "Автокадры · \(e.count ?? 0) из 12" : "Снимок · \(e.count ?? 0)")
@@ -614,7 +698,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                 connected = false; listing = nil; questionAfterPick = nil; setScope("")
             }
             finishTask()
-            if e.type != "unresponsive" { voice.stop() }
+            if e.type == "fatal" {
+                voice.stop()
+            } else if voice.activation != .disabled {
+                voice.pauseForActivation()
+            } else if e.type == "error" {
+                voice.stop()
+            }
             overlay.clear()
             warning(e.text ?? "Не удалось выполнить задачу.")
         default: break
@@ -954,7 +1044,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     // It never survives a quit, a hidden panel or a change of sharing scope.
     private func enableLive() {
         guard !panel.busy, panel.live == .off, listing == nil else { return }
-        voice.stop()
+        if voice.activation == .disabled { voice.stop() }
+        else { voice.pauseForActivation() }
         panel.show()
         guard CGPreflightScreenCaptureAccess() else {
             warning("Откройте «Доступ к экрану и управлению…» в меню слева и разрешите Codex Vision запись экрана.")
@@ -1122,7 +1213,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         item("Обновить", "readUsage", enabled: connected, in: limits)
         item("Спрашивать при 50% и 100%", "confirmUsage", checked: settings.bool(forKey: "confirmUsage"), in: limits)
         if panel.busy { item("Уточнить текстом", "edit") }
-        item("Микрофон    ⌘D", "mic", checked: voice.requested)
+        let micTitle = panel.preparingVoice ? "Отменить включение микрофона" :
+            (panel.waitingForVoice ? "Выключить микрофон полностью" : "Микрофон    ⌘D")
+        item(micTitle, "mic", checked: voice.listening && !panel.waitingForVoice)
+        let wakeEnabled = settings.bool(forKey: wakeSetting)
+        item("Включать голосом…", "voiceActivation", checked: wakeEnabled,
+             enabled: wakeEnabled || (!panel.busy && !voice.dictating && !panel.preparingVoice && voice.supportsActivation))
+        if panel.busy { item("Остановить только задачу", "cancelTask", enabled: !cancelling) }
         if panel.busy || voice.requested { item("Остановить    Esc Esc", "stop") }
         header("Что видит Codex")
         item(panel.live == .off ? "Постоянно видеть экран…" : "Остановить трансляцию", "live",
@@ -1346,6 +1443,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         case "mic":
             if !panel.isVisible { panel.show() }
             toggleVoice()
+        case "voiceActivation": toggleVoiceActivation()
+        case "cancelTask":
+            guard panel.busy, !cancelling else { return }
+            customMessage = "Задача остановлена без повтора."
+            takeoverApp = nil
+            stop(manual: true, keepMicrophone: true)
         case "stop": stop()
         case "quit": NSApp.terminate(nil)
         case "removeHint": overlay.remove(at: overlay.marks.count - 1)

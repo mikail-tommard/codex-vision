@@ -14,6 +14,14 @@ static BOOL processPathMatches(pid_t pid, NSString *raw) {
  char current[PROC_PIDPATHINFO_MAXSIZE]={0};
  return proc_pidpath(pid,current,sizeof(current))>0&&[raw isEqualToString:@(current)];
 }
+// Foundation may drop /private from an existing per-user clone path.
+// Recognize only that spelling difference. Keep the kernel's original
+// path for the PID, executable and signing checks below.
+static BOOL validClonePath(NSString *actual) {
+ NSString *standard=actual.stringByStandardizingPath;
+ if([actual isEqualToString:standard])return YES;
+ return [standard hasPrefix:@"/var/folders/"]&&[actual isEqualToString:[@"/private" stringByAppendingString:standard]];
+}
 static BOOL unchangedFile(struct stat a,struct stat b) {
  return a.st_dev==b.st_dev&&a.st_ino==b.st_ino&&a.st_size==b.st_size&&a.st_mtimespec.tv_sec==b.st_mtimespec.tv_sec&&a.st_mtimespec.tv_nsec==b.st_mtimespec.tv_nsec&&a.st_ctimespec.tv_sec==b.st_ctimespec.tv_sec&&a.st_ctimespec.tv_nsec==b.st_ctimespec.tv_nsec;
 }
@@ -46,7 +54,7 @@ int cv_process_matches(int pid,const char *raw,const char *expected,char **error
  NSString *actual=[NSString stringWithUTF8String:raw];
  NSString *executable=[NSString stringWithUTF8String:expected];
  if(pid<=0||!actual||!executable||![actual isAbsolutePath]||![executable isAbsolutePath]||[actual rangeOfString:@".code_sign_clone/"].location==NSNotFound||![actual.lastPathComponent isEqualToString:executable.lastPathComponent])return 0;
- if(![actual isEqualToString:actual.stringByStandardizingPath]||![executable isEqualToString:executable.stringByStandardizingPath])return 0;
+ if(!validClonePath(actual)||![executable isEqualToString:executable.stringByStandardizingPath])return 0;
  if(!processPathMatches((pid_t)pid,actual)){identityError(error,@"running executable path changed or is unreadable",errSecCSNoSuchCode);return 0;}
  NSString *macos=executable.stringByDeletingLastPathComponent;
  NSString *contents=macos.stringByDeletingLastPathComponent;

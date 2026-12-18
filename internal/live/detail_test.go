@@ -134,7 +134,7 @@ func TestLiveDetailMapping(t *testing.T) {
 	if json.Unmarshal([]byte(r.Items[0]["text"].(string)), &result) != nil || result.Frame.Kind != "full" || result.Frame.Width != 1280 {
 		t.Fatal("wide edit should return full window")
 	}
-	full := d.scopeTool(ctx, "desktop_overview", raw(object{}), "rapid", "desktop", nil, st)
+	full := d.scopeTool(ctx, "desktop_overview", raw(object{}), panelCall{speed: "rapid", scope: "desktop", stream: st})
 	if !full.Success || full.Snapshot.View.Width != 1920 || len(full.foreground) != 0 {
 		t.Fatal("explicit full view lost resolution")
 	}

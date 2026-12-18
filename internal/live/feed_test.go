@@ -2,10 +2,34 @@ package live
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestRapidChangeWaitPreservesDeadlinesAndChecks(t *testing.T) {
+	for _, tt := range []struct {
+		args object
+		fast bool
+	}{
+		{object{}, true},
+		{object{"wait_for": "change", "wait_ms": 0, "settle_ms": 0}, true},
+		{object{"settle_ms": 100, "image_on_timeout": true}, true},
+		{object{"image_on_timeout": false}, true},
+		{object{"wait_for": "response"}, false},
+		{object{"ready_when": object{}}, false},
+		{object{"expect": object{}}, false},
+		{object{"watch_region": object{}}, false},
+		{object{"wait_ms": 1400}, false},
+		{object{"settle_ms": 450}, false},
+	} {
+		var args map[string]json.RawMessage
+		if err := json.Unmarshal(raw(tt.args), &args); err != nil || rapidChangeWait(args) != tt.fast {
+			t.Fatal(tt, err)
+		}
+	}
+}
 
 func TestRapidWaitKeepsExplicitAndVerifiedActions(t *testing.T) {
 	for _, tt := range []struct {
@@ -95,6 +119,13 @@ func TestOptionalForegroundRequiresConfirmedTarget(t *testing.T) {
 	if !r.hasImage() || len(r.Items) != 3 || !strings.Contains(r.Items[1]["text"].(string), "desktop_observe") {
 		t.Fatal("missing own view after a confirmed focus")
 	}
+	task := turn{quick: true}
+	task.compactObservation(&r)
+	nextRead := d.call(ctx, "desktop_observe", raw(object{}), "rapid")
+	task.compactObservation(&nextRead)
+	if !nextRead.Success || nextRead.hasImage() || len(nextRead.Items) != 2 || !strings.Contains(nextRead.Items[1]["text"].(string), "NEW view_id") {
+		t.Fatal("resent identical pixels from the newly focused window")
+	}
 	d.svc.Config.AllowedProcesses = []string{"different.exe"}
 	if len(d.foregroundView(ctx, "", "rapid")) > 0 || len(f.Actions) != 0 {
 		t.Fatal("prepared a disallowed app")
@@ -103,6 +134,38 @@ func TestOptionalForegroundRequiresConfirmedTarget(t *testing.T) {
 	if len(guide.foregroundView(ctx, "", "rapid")) > 0 {
 		t.Fatal("prepared input in guide mode")
 	}
+}
+
+func TestInitialForegroundIsNotSentTwice(t *testing.T) {
+	d, screen := streamDesktop(t)
+	screen.focused.Store(true)
+	p := dialogue(t, d)
+	p.commands <- command{Type: "live_start", Scope: "desktop"}
+	p.ticks <- time.Now()
+	p.wait(t, "live_ready")
+	p.commands <- command{Type: "submit", Text: "Проверь окно", Scope: "desktop", Live: true, Quick: true, Speed: "rapid"}
+	input := p.accept(t, "thread", "first")
+	if len(input) != 5 || input[3]["type"] != "image" {
+		t.Fatal("no initial foreground")
+	}
+	p.in <- packet{ID: raw(41), Method: "item/tool/call", Params: raw(object{
+		"threadId": "thread", "turnId": "first", "callId": "check", "tool": "desktop_observe", "arguments": object{},
+	})}
+	r := next(t, p.out)["result"].(toolReply)
+	if !r.Success || len(r.Items) != 2 || r.hasImage() || !strings.Contains(r.Items[1]["text"].(string), "NEW view_id") {
+		t.Fatal("an identical initial foreground image was resent")
+	}
+	var fresh struct {
+		View struct {
+			ID string `json:"view_id"`
+		} `json:"view"`
+	}
+	if json.Unmarshal([]byte(r.Items[0]["text"].(string)), &fresh) != nil || fresh.View.ID == "" ||
+		strings.Contains(input[2]["text"].(string), fresh.View.ID) || len(screen.Actions) != 0 {
+		t.Fatal("must refresh the view and keep the original pixels")
+	}
+	p.complete("thread", "first", "ответ", 3000)
+	p.wait(t, "done")
 }
 
 func TestResultFeedIsBoundedAndNeverDuplicatesActionImage(t *testing.T) {

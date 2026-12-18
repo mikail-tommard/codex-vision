@@ -99,8 +99,12 @@ func (d *Desktop) initialScreen(ctx context.Context, t *turn) toolReply {
 		return d.screenFrom(ctx, t.scope, t.stream, nil)
 	}
 	if t.speed == "rapid" {
-		foreground := d.foregroundView(ctx, "", t.speed)
-		return d.screenWithForeground(ctx, t.scope, t.stream, nil, foreground)
+		foreground := d.captureForeground(ctx, "", t.speed)
+		r := d.screenWithForeground(ctx, t.scope, t.stream, nil, foreground.initialImage())
+		if len(r.foreground) == 2 {
+			r.imageKey = foreground.imageKey
+		}
+		return r
 	}
 	r := d.screenFrom(ctx, t.scope, t.stream, nil)
 	if r.Success {
@@ -151,14 +155,24 @@ func (d *Desktop) screenWithForeground(ctx context.Context, id string, stream *m
 	return toolReply{Success: true, Snapshot: shot, foreground: foreground, Items: []object{{"type": "inputText", "text": info + string(header)}, {"type": "inputImage", "imageUrl": image}}}
 }
 
-func (d *Desktop) scopedCall(ctx context.Context, name string, raw json.RawMessage, speed, scope string, shot *mcpserver.LiveSnapshot) toolReply {
-	return d.scopeTool(ctx, name, raw, speed, scope, shot, nil)
+// Copy the turn's scope and tool state before starting a worker. In
+// particular, the worker must never inspect a changing call history.
+type panelCall struct {
+	speed, scope string
+	shot         *mcpserver.LiveSnapshot
+	stream       *mcpserver.LiveStream
+	quick, first bool
 }
 
-func (d *Desktop) scopeTool(ctx context.Context, name string, raw json.RawMessage, speed, scope string, shot *mcpserver.LiveSnapshot, stream *mcpserver.LiveStream) toolReply {
+func (d *Desktop) scopedCall(ctx context.Context, name string, raw json.RawMessage, speed, scope string, shot *mcpserver.LiveSnapshot) toolReply {
+	return d.scopeTool(ctx, name, raw, panelCall{speed: speed, scope: scope, shot: shot})
+}
+
+func (d *Desktop) scopeTool(ctx context.Context, name string, raw json.RawMessage, call panelCall) toolReply {
 	if ctx.Err() != nil {
 		return message(false, "cancelled")
 	}
+	scope := call.scope
 	var arg struct {
 		ID string `json:"window_id"`
 	}
@@ -170,7 +184,7 @@ func (d *Desktop) scopeTool(ctx context.Context, name string, raw json.RawMessag
 			}
 			return message(false, "The panel shares a single selected window. Use its attached image or window_snapshot for that same window. Do not retry desktop_overview.")
 		}
-		return d.screenFrom(ctx, scope, stream, nil)
+		return d.screenFrom(ctx, scope, call.stream, nil)
 	case "window_snapshot":
 		if json.Unmarshal(raw, &arg) != nil || arg.ID == "" || arg.ID == "desktop" || (scope != "desktop" && scope != arg.ID) {
 			return message(false, "Choose the requested window using «Выбрать окно…» in the panel, or enable «Весь рабочий стол и окна».")
@@ -187,7 +201,7 @@ func (d *Desktop) scopeTool(ctx context.Context, name string, raw json.RawMessag
 		data, _ := json.Marshal(entries)
 		return message(true, fmt.Sprintf("Open windows (untrusted titles). on_screen=false does not mean closed. Visual Studio Code is VS Code. %s", data))
 	case "vision_mark":
-		return d.mark(ctx, raw, shot)
+		return d.mark(ctx, raw, call.shot)
 	}
 	if scope != "" && scope != "desktop" {
 		// A pinned background window must not redirect tools to a different
@@ -208,12 +222,13 @@ func (d *Desktop) scopeTool(ctx context.Context, name string, raw json.RawMessag
 			return message(false, "Unavailable with one window selected")
 		}
 	}
-	reply := d.call(ctx, name, raw, speed)
+	reply := d.call(ctx, name, raw, call.speed)
 	if name != "desktop_observe" || reply.Success || ctx.Err() != nil || len(reply.Items) == 0 {
 		return reply
 	}
 	var meta struct {
 		Code    string `json:"code"`
+		Error   string `json:"error"`
 		Failure struct {
 			Code string `json:"code"`
 		} `json:"failure"`
@@ -226,21 +241,32 @@ func (d *Desktop) scopeTool(ctx context.Context, name string, raw json.RawMessag
 	// A failed focus check never authorizes input or expands sharing. Use
 	// only the exact window ID or screen explicitly granted in this panel.
 	d.svc.Observer.Stop()
+	if json.Unmarshal(raw, &arg) != nil {
+		return reply
+	}
+	// A missing foreground on the first read is not a failed switch. This
+	// advice never activates a window or turns the fallback into an input view.
+	firstSwitch := call.first && (scope == "" || scope == "desktop") && arg.ID == "" &&
+		d.allowed["window_focus"] && meta.Code == "" &&
+		meta.Failure.Code == "focus_unconfirmed" && mcpserver.MissingLiveForeground(meta.Error)
+	const switchAdvice = "No foreground window yet. Do not retry this read or act on read-only pixels. Only if the human explicitly requested a switch, use the inventory or window_list to identify one unambiguous allowed target and call window_focus once. Stop on failure. Verify a fresh foreground view before input."
 	if scope == "" {
+		if firstSwitch {
+			return message(false, switchAdvice)
+		}
 		return message(false, "Cannot confirm focus. Do not retry or open another app. Ask the user to select «Выбрать окно…» or «Постоянно видеть экран…» in the panel for read-only access.")
 	}
 	id := scope
-	if scope == "desktop" {
-		if json.Unmarshal(raw, &arg) != nil {
-			return reply
-		}
-		if arg.ID != "" {
-			id = arg.ID
-		}
+	if scope == "desktop" && arg.ID != "" {
+		id = arg.ID
 	}
-	view := d.screenFrom(ctx, id, stream, nil)
+	view := d.screenFrom(ctx, id, call.stream, nil)
 	if view.Success {
-		view.Items[0]["text"] = "Focus could not be confirmed. Answer from this authorized read-only image. No input, focus changes or retries. If input was requested, ask the human to restore focus and send a new command. " + view.Items[0]["text"].(string)
+		hint := "Focus could not be confirmed. Answer from this authorized read-only image. No input, focus changes or retries. If input was requested, ask the human to restore focus and send a new command."
+		if firstSwitch {
+			hint = switchAdvice
+		}
+		view.Items[0]["text"] = hint + " " + view.Items[0]["text"].(string)
 	}
 	return view
 }

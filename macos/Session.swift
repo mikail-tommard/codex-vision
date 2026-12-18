@@ -94,11 +94,20 @@ struct Event: Decodable {
     var count, total: Int?
     var local_ms: Int?
     var preview_id: UInt64?
-    var confirm, can_resume: Bool?
+    var confirm, can_resume, retrying, forbidden: Bool?
     var model: String?
     var models: [String: Bool]?
     var windows: [PanelWindow]?
     var windows_usage: [UsageWindow]?
+
+    var waitStatus: String? {
+        guard type == "waiting", let seconds = count, seconds >= 0 else { return nil }
+        if forbidden == true { return "Нет доступа · 403" }
+        let retry = retrying == true
+        if seconds == 0 { return retry ? "Codex пробует снова…" : "" }
+        let elapsed = String(format: "%d:%02d", seconds / 60, seconds % 60)
+        return (retry ? "Codex · повтор " : "Жду Codex · ") + elapsed
+    }
 }
 
 // One helper for one interaction history. Frames go directly from Go to
