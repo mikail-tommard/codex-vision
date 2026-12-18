@@ -235,6 +235,9 @@ func (d *Desktop) scopeTool(ctx context.Context, name string, raw json.RawMessag
 		d.svc.RecheckPanelFocus(ctx)
 	}
 	reply := d.call(ctx, name, raw, call.speed)
+	if name == "desktop_act" && !reply.Success {
+		return d.afterRejectedClick(ctx, call, reply)
+	}
 	if name != "desktop_observe" || reply.Success || ctx.Err() != nil || len(reply.Items) == 0 {
 		return reply
 	}

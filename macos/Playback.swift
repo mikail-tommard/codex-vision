@@ -2,16 +2,21 @@ import Foundation
 
 enum CaptionPosition: String, CaseIterable {
     case panel = "Под панелью", video = "Под видео", overVideo = "Поверх видео", cursor = "У курсора"
+    case nearVideo = "Рядом с видео", leftVideo = "Слева от видео", rightVideo = "Справа от видео", aboveVideo = "Над видео"
     case topLeft = "Слева сверху", top = "Сверху", topRight = "Справа сверху"
     case left = "Слева", center = "По центру", right = "Справа"
     case bottomLeft = "Слева снизу", bottom = "Снизу", bottomRight = "Справа снизу"
 
-    var followsPlayer: Bool { self == .video || self == .overVideo }
+    var followsPlayer: Bool { [.video, .overVideo, .nearVideo, .leftVideo, .rightVideo, .aboveVideo].contains(self) }
     var toolName: String {
         switch self {
         case .panel: return "panel"
         case .video: return "below_video"
         case .overVideo: return "over_video"
+        case .nearVideo: return "beside_video"
+        case .leftVideo: return "left_of_video"
+        case .rightVideo: return "right_of_video"
+        case .aboveVideo: return "above_video"
         case .cursor: return "cursor"
         case .topLeft: return "top_left"
         case .top: return "top"
@@ -29,11 +34,16 @@ enum CaptionPosition: String, CaseIterable {
     private static let locations: [(String, CaptionPosition)] = {
         let phrases: [(CaptionPosition, [String])] = [
             (.panel, ["под панелью", "под строкой ввода"]),
+            (.nearVideo, ["рядом с плеером", "рядом с роликом", "возле видео", "около видео", "next to the video"]),
+            (.rightVideo, ["справа от плеера", "справа от ролика", "справа от окна видео", "right of the video"]),
+            (.leftVideo, ["слева от плеера", "слева от ролика", "слева от окна видео", "left of the video"]),
+            (.aboveVideo, ["над роликом", "над плеером", "above the video"]),
             (.video, ["под видео", "под этим видео", "под роликом", "под плеером", "below the video", "under the video"]),
             (.overVideo, ["внизу видео", "на видео", "поверх видео", "поверх ролика", "на самом видео",
                           "поверх плеера", "поверх этого видео", "over the video", "on the video"]),
             (.cursor, ["у курсора", "под курсором", "возле курсора", "рядом с курсором",
-                       "там где курсор", "там где мышка", "где курсор", "вот здесь", "вот тут", "сюда", "здесь", "at the cursor"]),
+                       "там где курсор", "там где мышка", "где курсор", "где сейчас курсор", "где мышка",
+                       "вот здесь", "вот тут", "вот сюда", "сюда", "здесь", "тут", "at the cursor", "here"]),
             (.topLeft, ["слева вверху", "сверху слева", "вверху слева", "в левом верхнем углу", "в верхнем левом углу", "в левый верхний угол", "top left"]),
             (.topRight, ["справа вверху", "сверху справа", "вверху справа", "в правом верхнем углу", "в верхнем правом углу", "в правый верхний угол", "top right"]),
             (.bottomLeft, ["слева внизу", "внизу слева", "снизу слева", "в левом нижнем углу", "в нижнем левом углу", "в левый нижний угол", "bottom left"]),
@@ -67,6 +77,75 @@ enum CaptionPosition: String, CaseIterable {
     }
 }
 
+// Physical offsets are in Mac points. Screen coordinates use a top-left
+// origin on the pointer's display. Only a verified panel image can supply
+// absolute desktop coordinates spanning several monitors.
+enum CaptionTarget: Equatable {
+    case percent(Int, Int), screen(Int, Int), offset(Int, Int), desktop(Int, Int)
+
+    private static let spoken: [String: Int] = [
+        "ноль": 0, "один": 1, "два": 2, "три": 3, "четыре": 4, "пять": 5, "шесть": 6,
+        "семь": 7, "восемь": 8, "девять": 9, "десять": 10, "одиннадцать": 11, "двенадцать": 12,
+        "тринадцать": 13, "четырнадцать": 14, "пятнадцать": 15, "шестнадцать": 16,
+        "семнадцать": 17, "восемнадцать": 18, "девятнадцать": 19, "двадцать": 20,
+        "тридцать": 30, "сорок": 40, "пятьдесят": 50, "шестьдесят": 60, "семьдесят": 70,
+        "восемьдесят": 80, "девяносто": 90, "сто": 100, "двести": 200, "триста": 300,
+        "четыреста": 400, "пятьсот": 500, "шестьсот": 600, "семьсот": 700, "восемьсот": 800,
+        "девятьсот": 900, "тысяча": 1000, "тысячу": 1000
+    ]
+
+    private static func number(_ words: inout ArraySlice<String>) -> Int? {
+        guard let first = words.first else { return nil }
+        if let n = Int(first), (0...32768).contains(n) { words.removeFirst(); return n }
+        guard var value = spoken[first] else { return nil }
+        words.removeFirst()
+        for unit in [1000, 100, 10] {
+            guard value >= unit, value % unit == 0, let next = words.first,
+                  let n = spoken[next], n > 0, n < unit else { continue }
+            value += n
+            words.removeFirst()
+        }
+        return value
+    }
+
+    static func parse(_ text: String) -> Self? {
+        var words = text.split(separator: " ").map(String.init)[...]
+        func eat(_ options: String...) -> Bool {
+            guard let next = words.first, options.contains(next) else { return false }
+            words.removeFirst()
+            return true
+        }
+        let short = eat("чуть", "немного")
+        _ = eat("на", "в")
+        _ = eat("точку", "координаты", "позицию")
+        let directions = ["выше": (0,-1), "вверх": (0,-1), "ниже": (0,1), "вниз": (0,1),
+                          "правее": (1,0), "вправо": (1,0), "левее": (-1,0), "влево": (-1,0)]
+        if let first = words.first, let d = directions[first] {
+            words.removeFirst()
+            _ = eat("на")
+            let amount = number(&words) ?? (short ? 24 : 56)
+            _ = eat("пикселей", "пикселя", "пиксель", "точек")
+            guard words.isEmpty, (1...8192).contains(amount) else { return nil }
+            return .offset(d.0 * amount, d.1 * amount)
+        }
+        guard let a = number(&words) else { return nil }
+        _ = eat("пикселей", "пикселя", "пиксель", "точек")
+        if words.count == 1, let d = directions[words.first!], (1...8192).contains(a) {
+            return .offset(d.0 * a, d.1 * a)
+        }
+        let percent = eat("процентов", "процента", "процент")
+        _ = eat("слева")
+        _ = eat("и", "на")
+        _ = eat("на")
+        guard let b = number(&words) else { return nil }
+        let percentY = eat("процентов", "процента", "процент")
+        _ = eat("сверху")
+        guard words.isEmpty else { return nil }
+        if percent || percentY { return a <= 100 && b <= 100 ? .percent(a, b) : nil }
+        return .screen(a, b)
+    }
+}
+
 enum VideoTranslation: String, CaseIterable {
     case toRussian = "en_ru", toEnglish = "ru_en"
     var source: String { self == .toRussian ? "en-US" : "ru-RU" }
@@ -79,12 +158,17 @@ enum VideoTranslation: String, CaseIterable {
 struct CaptionRequest: Equatable {
     enum Action: Equatable {
         case listen, show, hide, history, microphone, move, moveReply, original, translate(VideoTranslation)
+        case hideLabels, selectVideo
     }
     let action: Action
     let position: CaptionPosition?
-    init(_ action: Action, _ position: CaptionPosition? = nil) {
+    let target: CaptionTarget?
+    let videoText: Bool
+    init(_ action: Action, _ position: CaptionPosition? = nil, target: CaptionTarget? = nil, videoText: Bool = false) {
         self.action = action
-        self.position = position
+        self.position = target == nil ? position : .cursor
+        self.target = target
+        self.videoText = videoText
     }
     static let show = Self(.show)
     static let hide = Self(.hide)
@@ -92,22 +176,52 @@ struct CaptionRequest: Equatable {
 
     // The model can only select a native display action and placement.
     // It cannot supply any subtitle text, turn on a mic or choose a file.
-    static func fromPanelTool(mode: String, placement: String) -> Self? {
+    static func fromPanelTool(mode: String, placement: String, x: Int? = nil, y: Int? = nil) -> Self? {
         let place = CaptionPosition.allCases.first { $0.toolName == placement }
-        guard place != nil || placement == "keep" else { return nil }
+        var target: CaptionTarget?
+        if let x, let y {
+            switch placement {
+            case "desktop_point" where (-65536...98304).contains(x) && (-65536...98304).contains(y):
+                target = .desktop(x, y)
+            case "percent" where (0...100).contains(x) && (0...100).contains(y):
+                target = .percent(x, y)
+            case "offset" where (-8192...8192).contains(x) && (-8192...8192).contains(y) && (x != 0 || y != 0):
+                target = .offset(x, y)
+            default: return nil
+            }
+        } else if x != nil || y != nil || (place == nil && placement != "keep") { return nil }
         switch mode {
-        case "original": return Self(.show, place)
-        case "translate_ru": return Self(.translate(.toRussian), place)
-        case "translate_en": return Self(.translate(.toEnglish), place)
-        case "move" where place != nil: return Self(.move, place)
-        case "hide": return .hide
+        case "original": return Self(.show, place, target: target)
+        case "translate_ru": return Self(.translate(.toRussian), place, target: target)
+        case "translate_all_ru": return Self(.translate(.toRussian), place, target: target, videoText: true)
+        case "translate_en": return Self(.translate(.toEnglish), place, target: target)
+        case "move" where place != nil || target != nil: return Self(.move, place, target: target)
+        case "hide" where placement == "keep": return .hide
+        case "hide_labels" where placement == "keep": return Self(.hideLabels)
         default: return nil
         }
     }
 
-    static func parse(_ raw: String, listening: Bool) -> Self? {
-        guard raw.utf8.count <= 400 else { return nil }
+    private static func specificLocation(_ text: String) -> Self? {
+        let moves = ["поставь перевод", "поставь субтитры", "перенеси перевод", "перенеси субтитры",
+                     "перемести перевод", "перемести субтитры", "сдвинь перевод", "сдвинь субтитры",
+                     "подвинь перевод", "подвинь субтитры", "передвинь перевод", "передвинь субтитры",
+                     "сдвинь плашку", "поставь плашку", "перевод", "субтитры"]
+        for prefix in moves + ["показывай перевод", "выводи перевод", "переводи видео"] where text.hasPrefix(prefix + " ") {
+            let tail = String(text.dropFirst(prefix.count + 1))
+            if ["влево", "вправо", "вверх", "вниз"].contains(tail), !prefix.hasPrefix("сдвинь") { continue }
+            if let point = CaptionTarget.parse(tail) {
+                let action: Action = moves.contains(prefix) ? .move : .translate(.toRussian)
+                return Self(action, target: point)
+            }
+        }
+        return nil
+    }
+
+    static func parse(_ raw: String, listening: Bool, spoken: Bool = false) -> Self? {
+        guard raw.utf8.count <= 400, !raw.contains("?"), !raw.contains("-"), !raw.contains("−") else { return nil }
         var text = raw.lowercased().replacingOccurrences(of: "ё", with: "е")
+            .replacingOccurrences(of: "%", with: " процентов ")
             .split(whereSeparator: { !$0.isLetter && !$0.isNumber }).joined(separator: " ")
         for extra in ["пожалуйста", "прямо сейчас", "в реальном времени", "на экране", "на экран",
                       "без пауз", "сразу", "постоянно", "онлайн", "мне"] {
@@ -119,10 +233,62 @@ struct CaptionRequest: Equatable {
         if text == "скрою текст" { text = "скрой текст" }
         if text == "переводе видео" { text = "переводи видео" }
         if text == "перенести субтитров права" { text = "перенеси субтитры вправо" }
-        let position = CaptionPosition.extract(&text)
+        if spoken {
+            // The small Russian recognizer often joins «речь и» and
+            // confuses the imperative with the unstressed -е ending.
+            text = text.replacingOccurrences(of: "переводе все", with: "переводи все")
+                .replacingOccurrences(of: "переводе речи надписи", with: "переводи речь и надписи")
+                .replacingOccurrences(of: "переводе речи надпись", with: "переводи речь и надписи")
+            if text.hasPrefix("сдвинул перевод на ") {
+                text = "сдвинь" + text.dropFirst("сдвинул".count)
+            }
+        }
+        if ["выключи перевод надписей", "скрой перевод надписей", "скрой надписи", "оставь только перевод речи"].contains(text) {
+            return Self(.hideLabels)
+        }
+        if ["выбери область видео", "выбрать область видео", "укажу область видео"].contains(text) { return Self(.selectVideo) }
+        if let custom = specificLocation(text) { return custom }
+        if listening, ["чуть выше", "чуть ниже", "чуть левее", "чуть правее",
+                       "немного выше", "немного ниже", "немного левее", "немного правее"].contains(text),
+           let shift = CaptionTarget.parse(text) { return Self(.move, target: shift) }
+        var position = CaptionPosition.extract(&text)
+        if position == nil && text.hasSuffix(" рядом") {
+            text.removeLast(" рядом".count)
+            position = .nearVideo
+        }
+        if position != nil && (text.contains("переводи") || text.contains("переводить")) {
+            for suffix in [" и показывай перевод", " и выводи перевод", " и обозначай перевод", " и обозначать перевод",
+                           " и показывать перевод", " и выводи", " и показывай"] {
+                if text.hasSuffix(suffix) { text.removeLast(suffix.count); break }
+            }
+        }
+        let starters = ["следи за видео и слушай и ", "следи за видео слушай и ", "следи за видео слушай ",
+                        "следи и слушай видео и ", "следи и слушай видео ", "следить и слушать видео и ",
+                        "следить и слушать видео ", "следи за видео и ", "слушай видео и ", "слушай видео ",
+                        "смотри и слушай видео и ", "смотри и слушай видео ", "смотри видео и ", "следи за роликом и ", "слушай и "]
+        var translation = text
+        if let start = starters.first(where: { translation.hasPrefix($0) }) { translation.removeFirst(start.count) }
+        if ["переводи видео и надписи", "переводи видео и текст", "переводи речь и надписи",
+            "переводи речь и английские надписи", "переводи английские надписи", "переводи видео с надписями",
+            "переводи речь и надписи на видео", "переводи голос и текст", "переводи речь и текст",
+            "переводи надписи на видео", "переводи надписи", "переводи все", "переводить все", "переводи все на русский",
+            "переводи все с английского на русский", "переводи все что слышишь и видишь",
+            "переводи все включая надписи", "включи перевод надписей", "включи перевод речи и надписей"].contains(translation),
+           listening || translation != text || text.contains("видео") || text.contains("надписи") ||
+           text.contains("надписей") || text.contains("и текст") || text.contains("видишь") {
+            return Self(.translate(.toRussian), position ?? .nearVideo, videoText: true)
+        }
+        if translation != text && ["переводи", "переводи на русский", "переводи речь", "показывай перевод",
+                                    "выводи перевод", "переводи с английского на русский"].contains(translation) {
+            return Self(.translate(.toRussian), position ?? .nearVideo)
+        }
         if position != nil && text.hasSuffix(" и выводи") { text.removeLast(" и выводи".count) }
         if position != nil && text.hasSuffix(" субтитров") && !text.hasSuffix("перевод субтитров") {
             text = String(text.dropLast("субтитров".count)) + "субтитры"
+        }
+        if let position = position,
+           listening && ["перевод", "плашку", "подвинь", "сдвинь", "сдвинь перевод"].contains(text) {
+            return Self(.move, position)
         }
         if let position = position,
            ["выводи ответ", "выводи ответы", "покажи ответ", "показывай ответы", "перенеси ответ",
@@ -134,7 +300,8 @@ struct CaptionRequest: Equatable {
         }
         if let position = position,
            ["перемести субтитры", "перенеси субтитры", "передвинь субтитры", "поставь субтитры",
-            "перенеси текст", "перемести текст", "перенеси перевод", "перемести перевод",
+            "перенеси текст", "перемести текст", "перенеси перевод", "перемести перевод", "поставь перевод",
+            "передвинь перевод", "поставь плашку", "поставь текст", "подвинь перевод", "поставь", "передвинь",
             "выводи", "выводить", "теперь выводи", "показывай",
             "перенеси", "перемести", "выводи дальше", "продолжай выводить"].contains(text) {
             return Self(.move, position)
@@ -200,6 +367,7 @@ struct CaptionState {
     let pair: VideoTranslation?
     let position: CaptionPosition
     let english, russian, toRussian, toEnglish: Bool
+    var videoText = false
 
     var mode: String {
         if !listening { return "audio_off" }
@@ -209,7 +377,7 @@ struct CaptionState {
     }
 
     var payload: [String: Any] {
-        ["revision": revision, "mode": mode, "video_language": language, "position": position.toolName,
+        ["revision": revision, "mode": mode, "video_language": language, "position": position.toolName, "video_text": videoText,
          "english_speech": english, "russian_speech": russian,
          "english_to_russian": toRussian, "russian_to_english": toEnglish]
     }
@@ -217,6 +385,7 @@ struct CaptionState {
     enum Decision: String { case apply, consent, switching, notes, unavailable, stale }
     func decision(_ request: CaptionRequest, notes: Bool) -> Decision {
         switch request.action {
+        case .hideLabels: return listening && videoText ? .apply : .stale
         case .hide: return listening ? .apply : .stale
         case .move: return listening && visible && request.position != nil ? .apply : .stale
         case .show:

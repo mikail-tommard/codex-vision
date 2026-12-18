@@ -5,8 +5,10 @@ package macos
 import (
 	"context"
 	"image"
+	"image/draw"
 	"image/png"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -20,6 +22,9 @@ func TestTextSearchBounds(t *testing.T) {
 	cancel()
 	if _, err := findText(ctx, im, "Export"); err == nil {
 		t.Fatal("cancelled")
+	}
+	if _, err := (&Desktop{}).ReadVideoText(ctx, im); err == nil {
+		t.Fatal("cancelled video text read")
 	}
 }
 
@@ -36,6 +41,20 @@ func TestTextSearchFixture(t *testing.T) {
 	im, err := png.Decode(f)
 	if err != nil {
 		t.Fatal(err)
+	}
+	rgba := image.NewRGBA(im.Bounds())
+	draw.Draw(rgba, im.Bounds(), im, im.Bounds().Min, draw.Src)
+	started := time.Now()
+	lines, err := (&Desktop{}).ReadVideoText(t.Context(), rgba)
+	found := false
+	for _, line := range lines {
+		if strings.Contains(strings.ToLower(line.Text), "export") && line.Bounds.Contains(86*im.Bounds().Dx()/580, 47*im.Bounds().Dy()/240) {
+			found = true
+		}
+	}
+	t.Logf("video text in %s", time.Since(started))
+	if err != nil || !found {
+		t.Error("English video label or coordinates missing", lines, err)
 	}
 	for _, tc := range []struct {
 		query string

@@ -126,6 +126,29 @@ func (s *displayStream) Latest(ctx context.Context) (image.Image, uint64, error)
 	return out, sequence, nil
 }
 
+// VideoFrame copies only the player from the selected display. It reuses
+// the LIVE surface without rendering or allocating the rest of the desktop.
+func (s *displayStream) VideoFrame(ctx context.Context, display int, crop platform.Rect) (*image.RGBA, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !crop.Valid() || crop.Width > 12_000_000/crop.Height || display < 0 || display >= len(s.displays) {
+		return nil, errors.New("invalid player rectangle")
+	}
+	if ready, err := s.revision(ctx); err != nil || ready == 0 {
+		return nil, errors.New("video frame unavailable")
+	}
+	out := image.NewRGBA(image.Rect(0, 0, crop.Width, crop.Height))
+	r := image.Rect(crop.X, crop.Y, crop.X+crop.Width, crop.Y+crop.Height)
+	if C.cv_stream_crop(s.displays[display].handle, captureRect(r), (*C.uchar)(unsafe.Pointer(&out.Pix[0])),
+		C.size_t(len(out.Pix)), C.int(out.Stride)) <= 0 {
+		return nil, errors.New("cannot copy video frame")
+	}
+	if _, err := s.revision(ctx); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (s *displayStream) Close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()

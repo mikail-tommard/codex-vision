@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"cmp"
 	"context"
+	"errors"
 	"example.com/codex-vision/internal/input"
 	"example.com/codex-vision/internal/observation"
 	"example.com/codex-vision/internal/platform"
@@ -10,6 +11,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"time"
 )
+
+var errClickTargetChanged = errors.New("stale view: click target changed or could not be verified; no click posted")
 
 type DesktopStep struct {
 	expectedControl   *platform.UIControl
@@ -31,6 +34,7 @@ type DesktopStep struct {
 }
 type DesktopBatchArgs struct {
 	reviewEdit     bool
+	checkClick     bool
 	Expect         *ExpectedState `json:"expect,omitempty" jsonschema:"Optional exact native UI postcondition; mutually exclusive with ready_when"`
 	WaitFor        string         `json:"wait_for,omitempty" jsonschema:"change (default) for navigation; response for a stable own change followed by another stable change. AX ready_when takes precedence. Visual changes do not prove an opponent response"`
 	ResultMode     string         `json:"result_mode,omitempty" jsonschema:"auto (default): text on confirmed AX readiness, otherwise image. image: always inspect final visual state. Use image when the next decision needs new visual information, e.g. games"`
@@ -251,6 +255,7 @@ func (v *Service) runDesktopBatch(ctx context.Context, a DesktopBatchArgs, befor
 	}
 	interaction, status, frame, err := v.Observer.ActAndWait(ctx, a.ID, observation.ActionWaitOptions{
 		Interactive: v.ForegroundCapture && a.Motion == "rapid",
+		FreshClick:  a.checkClick,
 		ReviewAt:    reviewAt,
 		FocusDetail: v.ForegroundCapture && beforeStep != nil && a.Motion == "rapid" && a.ResultMode == "auto",
 		Settle:      time.Duration(a.SettleMS) * time.Millisecond, Wait: time.Duration(a.WaitMS) * time.Millisecond,
@@ -305,6 +310,12 @@ func (v *Service) runDesktopBatch(ctx context.Context, a DesktopBatchArgs, befor
 		if err != nil {
 			frame = nil
 		}
+	}
+	// ActAndWait conservatively treats any callback failure as possible input.
+	// This local rejection is raised exclusively before the first v.action.
+	if err == errClickTargetChanged && a.checkClick && len(stepMS) == 0 {
+		interaction.Stage = "click_target_changed"
+		interaction.Attempted, interaction.MayHaveChanged = false, false
 	}
 	if err != nil && completed > 0 {
 		interaction.MayHaveChanged = true

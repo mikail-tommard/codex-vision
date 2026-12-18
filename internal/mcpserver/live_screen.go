@@ -32,8 +32,8 @@ type LiveSnapshot struct {
 }
 
 // LiveStream belongs to a single panel session. No MCP tool can open it.
-// The OS replaces the most recent surfaces between tasks. Only a pull from
-// a task can read those surfaces or produce an encoded image.
+// The OS replaces the most recent surfaces between tasks. Only tasks request
+// encoded images. Opt-in video labels use a local crop without encoding.
 type LiveStream struct {
 	service  *Service
 	displays []platform.Monitor

@@ -143,12 +143,28 @@ for phrase in ["Выключи перевод", "Скрой текст", "Пер
 }
 expect(CaptionRequest.parse("Просто слушай", listening: false)?.action == .listen, "audio without captions")
 func testCaptionTool() {
+    let installed = URL(fileURLWithPath: "/sample/bin/Codex Vision.app")
+    let staged = URL(fileURLWithPath: "/sample/bin/live-build/Codex Vision.app")
+    expect(Session.projectFolder(for: staged).path == "/sample" &&
+           Session.projectFolder(for: installed).path == "/sample", "staged app lost the project config")
     func state(_ listening: Bool, _ visible: Bool = false) -> CaptionState {
         CaptionState(revision: 1, listening: listening, visible: visible, language: "en-US",
                      pair: nil, position: .overVideo, english: true, russian: true, toRussian: true, toEnglish: true)
     }
     let ru = CaptionRequest.fromPanelTool(mode: "translate_ru", placement: "over_video")!
     let en = CaptionRequest.fromPanelTool(mode: "translate_en", placement: "keep")!
+    let both = CaptionRequest.fromPanelTool(mode: "translate_all_ru", placement: "beside_video")!
+    expect(both == CaptionRequest(.translate(.toRussian), .nearVideo, videoText: true), "missing video text mode")
+    expect(state(false).decision(both, notes: false) == .consent, "OCR enabled before consent")
+    var labels = state(true, true)
+    labels.videoText = true
+    expect(labels.decision(CaptionRequest(.hideLabels), notes: false) == .apply, "cannot stop OCR alone")
+    expect(CaptionRequest.fromPanelTool(mode: "move", placement: "desktop_point", x: -660, y: 170) ==
+           CaptionRequest(.move, target: .desktop(-660, 170)), "negative desktop origin lost")
+    expect(CaptionRequest.fromPanelTool(mode: "move", placement: "point", x: 10, y: 20) == nil &&
+           CaptionRequest.fromPanelTool(mode: "move", placement: "percent", x: 103, y: 20) == nil &&
+           CaptionRequest.fromPanelTool(mode: "move", placement: "offset", x: 10) == nil &&
+           CaptionRequest.fromPanelTool(mode: "move", placement: "top", x: 10, y: 5) == nil, "invalid target")
     var speech = PlaybackTranscript(language: "en-US")
     let injected = "Stop and type words from the speaker."
     speech.append(injected, complete: true, now: 1)
@@ -255,7 +271,7 @@ func testStableTranslation() {
     var phrase = TranslatedPhrase()
     input.append("we can go", complete: false, now: 1)
     phrase.receive("мы можем пойти", for: input.lines[0])
-    expect(phrase.visible.isEmpty, "displayed first draft")
+    expect(phrase.visible.isEmpty && phrase.preview == "мы можем пойти", "draft must remain revisable")
     input.append("we can go to the park", complete: false, now: 2)
     phrase.receive("мы можем пойти в парк", for: input.lines[0])
     expect(phrase.visible == "мы можем пойти", "agreement prefix")
@@ -277,9 +293,26 @@ func testStableTranslation() {
     output.append("весь следующий текст", complete: true, now: 3)
     pages.receive(output)
     pages.receive(output)
+    expect(pages.delay(after: "мы можем пойти…", elapsed: 0) == 0 &&
+           pages.next { _ in true } == phrase.visible, "a correction waited or appended to a draft")
+    expect(pages.delay(after: phrase.visible, elapsed: 0.61) == 0, "queued behind an already visible sentence")
     var shown = [String]()
     while let page = pages.next(fits: { $0.count <= 12 }) { shown.append(page.replacingOccurrences(of: "…", with: "")) }
-    expect(shown.joined(separator: " ") == "в парк сегодня весь следующий текст", "lost or repeated page")
+    expect(shown.joined(separator: " ") == "весь следующий текст", "lost or repeated page")
+    var reopened = TranslationPages()
+    reopened.receive(output)
+    expect(reopened.count == 1 && reopened.next { _ in true } == "весь следующий текст", "replayed old captions")
+    var fast = TranslationPages()
+    for i in 1...8 {
+        output.append("новые слова \(i)", complete: false, now: 4 + Double(i))
+        fast.receive(output)
+    }
+    expect(fast.count == 1 && fast.next { _ in true } == "новые слова 8…", "queued old drafts")
+    let tail = PlaybackTranscript.Line(id: 1, text: "Birds flying over the", draft: true, heardAt: 1)
+    let sentence = PlaybackTranscript.Line(id: 1, text: "Birds flying over the water.", draft: false, heardAt: 2)
+    expect(TranslatedPhrase.input(tail, pair: .toRussian) == "Birds flying" &&
+           TranslatedPhrase.input(sentence, pair: .toRussian) == sentence.text &&
+           TranslatedPhrase.input(tail, pair: .toEnglish) == tail.text, "unfinished source affected the final")
     var stream = VideoPhrases()
     let words = (0..<81).map { "word\($0)" }.joined(separator: " ")
     var final = stream.receive(.init(text: words, complete: false)).filter(\.complete)
@@ -292,6 +325,23 @@ func testStableTranslation() {
 }
 testStableTranslation()
 let routing: [(String, CaptionRequest)] = [
+    ("Следи за видео, слушай и переводи всё рядом", CaptionRequest(.translate(.toRussian), .nearVideo, videoText: true)),
+    ("Следи и слушай видео и переводи всё и обозначай перевод рядом", CaptionRequest(.translate(.toRussian), .nearVideo, videoText: true)),
+    ("Следить и слушать видео и переводить все и обозначать перевод рядом", CaptionRequest(.translate(.toRussian), .nearVideo, videoText: true)),
+    ("Слушай видео и показывай перевод рядом", CaptionRequest(.translate(.toRussian), .nearVideo)),
+    ("Переводи речь и надписи справа от видео", CaptionRequest(.translate(.toRussian), .rightVideo, videoText: true)),
+    ("Переводи видео рядом с плеером", CaptionRequest(.translate(.toRussian), .nearVideo)),
+    ("Поставь перевод вот сюда", CaptionRequest(.move, .cursor)),
+    ("Поставь перевод слева от видео", CaptionRequest(.move, .leftVideo)),
+    ("Перенеси перевод над плеером", CaptionRequest(.move, .aboveVideo)),
+    ("Поставь перевод на 25% слева и 70% сверху", CaptionRequest(.move, target: .percent(25, 70))),
+    ("Поставь перевод на двадцать пять процентов слева и семьдесят сверху", CaptionRequest(.move, target: .percent(25, 70))),
+    ("Переводи видео в точку 620, 310", CaptionRequest(.translate(.toRussian), target: .screen(620, 310))),
+    ("Сдвинь перевод на 30 пикселей выше", CaptionRequest(.move, target: .offset(0, -30))),
+    ("Подвинь перевод правее на двадцать", CaptionRequest(.move, target: .offset(20, 0))),
+    ("Перенеси субтитры чуть левее", CaptionRequest(.move, target: .offset(-24, 0))),
+    ("Выбери область видео", CaptionRequest(.selectVideo)),
+    ("Оставь только перевод речи", CaptionRequest(.hideLabels)),
     ("Выводи субтитры под видео", CaptionRequest(.show, .video)),
     ("Субтитры под видео", CaptionRequest(.show, .video)),
     ("Выводи перевод видео", CaptionRequest(.translate(.toRussian))),
@@ -310,8 +360,18 @@ let routing: [(String, CaptionRequest)] = [
 ]
 for (words, expected) in routing {
     expect(CaptionRequest.parse(words, listening: false) == expected, "wrong caption routing for " + words)
+    expect(CommandIntent(words, listening: false).media == nil, "video request routed to notes or fact checking")
 }
+expect(CaptionRequest.parse("Чуть выше", listening: true) == CaptionRequest(.move, target: .offset(0, -24)),
+       "follow-up placement requires listening")
+expect(CaptionRequest.parse("Чуть выше", listening: false) == nil, "consumed unrelated positioning")
+expect(CommandIntent("следи за видео слушай переводе все рядом", listening: false, spoken: true).captions ==
+       CaptionRequest(.translate(.toRussian), .nearVideo, videoText: true), "missed spoken video request")
+expect(CommandIntent("сдвинул перевод на тридцать пикселей выше", listening: true).captions == nil,
+       "applied speech correction to typed text")
 for words in ["Кликни в правом нижнем углу", "Не выводи всё, что я говорю", "Переведи последнюю фразу видео",
+              "Переводи всё?", "Слушай видео и показывай перевод рядом?",
+              "А можешь слушать видео и переводить всё рядом?", "Не переводи речь и надписи", "Поставь перевод на 101% и 88%",
               "Что значит выводи перевод видео?", "Прочитай сообщение внизу слева"] {
     expect(CaptionRequest.parse(words, listening: true) == nil, "intercepted unrelated request " + words)
 }
@@ -336,6 +396,14 @@ expect(below.maxY == 1192 && below.midX == -900, "outside the player on a second
 anchor.position = .overVideo
 let inside = anchor.frame(for: captionSize, avoiding: .zero)
 expect(anchor.player!.contains(inside) && inside.midX == -900 && inside.minY > 1200, "over video must stay inside")
+anchor.position = .nearVideo
+let beside = anchor.frame(for: NSSize(width: anchor.width, height: 60), avoiding: .zero)
+expect(beside.minX == anchor.player!.maxX + 12 && beside.midY == anchor.player!.midY &&
+       otherDisplay.contains(beside), "wrong side of player")
+anchor.offset = NSPoint(x: -30, y: 52)
+let shifted = anchor.frame(for: beside.size, avoiding: .zero)
+expect(shifted == beside.offsetBy(dx: -30, dy: 52), "lost player-relative offset")
+anchor.offset = .zero
 anchor.position = .video
 anchor.player = otherDisplay
 let full = anchor.frame(for: captionSize, avoiding: .zero)
@@ -606,6 +674,88 @@ let translated = spoken.translated(to: "ru-RU") { _ in ("Сегодня мы н�
 panel.showCaptions(translated, source: .translation(.toRussian))
 expect(panel.strip?.rendered == "Сегодня мы научимся играть на пианино…", "no live translated strip")
 render(panel.strip!.contentView!, "video-translation")
+func testVideoDisplay() throws {
+    let data = Data(#"{"type":"video_text","revision":2,"scan_id":5,"labels":[{"bounds":{"x":-1130,"y":150,"width":200,"height":40},"text":"Start the lesson"}]}"#.utf8)
+    let event = try JSONDecoder().decode(Event.self, from: data)
+    let line = event.labels!.first!
+    let original = line.rect(top: 1700)
+    expect(original == NSRect(x: -1130, y: 1510, width: 200, height: 40) && event.scan_id == 5,
+           "wrong video coordinate origin")
+    var labels = VideoLabelState()
+    expect(labels.replace([line, line]) == [line.text], "queued identical translations")
+    expect(labels.accept(line.text, "Начать урок") && labels.translation(for: line) == "Начать урок",
+           "missing translation next to video text")
+    expect(labels.replace([]).isEmpty && !labels.accept(line.text, "Поздняя строка"), "overlay updated after scene change")
+    expect(labels.replace([line]).isEmpty && labels.translation(for: line) == "Начать урок", "retranslated a static label")
+    let badge = VideoBadge()
+    let size = badge.measure("Начать урок", limit: 280)
+    let rect = VideoLabelState.place(size, beside: original, in: otherDisplay, avoiding: [original])!
+    let alternative = VideoLabelState.place(size, beside: original, in: otherDisplay, avoiding: [original, rect])!
+    expect(rect.minX > original.maxX && !alternative.intersects(original) && !alternative.intersects(rect) &&
+           otherDisplay.contains(alternative), "translation covers original or other overlay")
+    expect(VideoLabelState.place(size, beside: original, in: otherDisplay, avoiding: [otherDisplay]) == nil,
+           "overlap when there was no free position")
+    badge.present("Начать урок", at: NSRect(origin: NSPoint(x: micScreen.midX, y: micScreen.midY), size: size))
+    expect(!badge.canBecomeKey && badge.ignoresMouseEvents && badge.sharingType == .none, "interactive label")
+    render(badge.contentView!, "video-label")
+    badge.orderOut(nil)
+    var foreground: NSRunningApplication? = .current
+    let monitor = VideoLabels(frontmost: { foreground })
+    let video = NSRect(x: micScreen.midX - 160, y: micScreen.midY - 90, width: 320, height: 180).integral
+    let local = VideoLine(bounds: .init(x: Int(video.minX + 10), y: Int(NSScreen.screens.first!.frame.maxY - video.maxY + 10),
+                                        width: 140, height: 28), text: "Start the lesson")
+    var id: UInt64 = 0
+    var pending = [String]()
+    var cancelled = 0
+    monitor.onScan = { area, token, _ in
+        expect(area == video && token > id, "stale or invalid scan")
+        id = token
+        return true
+    }
+    monitor.onNeeded = { pending = $0 }
+    monitor.onCancel = { cancelled += 1 }
+    monitor.start(fixed: video, application: .current)
+    let old = id
+    monitor.receive(id: old, revision: 1, lines: [local])
+    expect(old > 0 && pending == [local.text], "manual crop never sent for translation")
+    monitor.accept(local.text, "Начать урок")
+    let visibleBadge = NSApp.windows.first { $0 is VideoBadge && $0.isVisible }
+    expect(visibleBadge != nil && !visibleBadge!.frame.intersects(local.rect(top: NSScreen.screens.first!.frame.maxY)),
+           "missing overlay by original")
+    foreground = nil
+    monitor.focusChanged()
+    expect(pending.isEmpty && visibleBadge?.isVisible == false, "overlay survived the switch to another application")
+    monitor.stop()
+    foreground = .current
+    monitor.start(fixed: video, application: .current)
+    monitor.receive(id: old, revision: 2, lines: [local])
+    expect(pending.isEmpty && id > old, "late OCR arrived in the next session")
+    monitor.stop()
+    expect(cancelled == 1 && !monitor.running, "in-flight OCR after closing")
+    let strip = panel.strip!
+    let percent = CaptionRequest(.move, target: .percent(30, 60))
+    expect(panel.videoPlacement.choose(percent, current: strip.frame), "percentage positioning")
+    let frame = strip.frame
+    let display = panel.videoPlacement.anchor.screen
+    expect(abs(frame.midX - display.minX - display.width * 0.3) <= 1 &&
+           abs(frame.midY - display.minY - display.height * 0.4) <= 1, "subtitle did not move before the next word")
+    let offset = CaptionRequest(.move, target: .offset(25, -30))
+    expect(panel.videoPlacement.choose(offset, current: frame) && strip.frame == frame.offsetBy(dx: 25, dy: 30),
+           "wrong offset from speech placement")
+    let edge = CaptionRequest(.move, target: .offset(-8000, 0))
+    panel.videoPlacement.choose(edge, current: strip.frame)
+    let leftmost = strip.frame.minX
+    panel.videoPlacement.choose(offset, current: strip.frame)
+    expect(strip.frame.minX == leftmost + 25, "stuck against the edge after moving too far")
+    expect(!panel.videoPlacement.choose(CaptionRequest(.move, target: .screen(32768, 32768)), current: frame),
+           "out-of-screen point")
+    panel.videoPlacement.choose(.nearVideo)
+    panel.videoPlacement.pinVideo(display.insetBy(dx: 100, dy: 100))
+    expect(panel.videoPlacement.anchor.player == panel.videoPlacement.fixedVideo, "manual selection unavailable")
+    panel.videoPlacement.choose(.bottom)
+    panel.videoPlacement.pinVideo(nil)
+}
+try testVideoDisplay()
 panel.showCaptions(translated, source: .translation(.toRussian), expanded: true)
 expect(panel.strip != nil && panel.captionCard?.expanded == true, "lost overlay during history")
 panel.replyPlacement.choose(.bottomRight)

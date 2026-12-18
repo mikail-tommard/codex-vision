@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"example.com/codex-vision/internal/mcpserver"
+	"example.com/codex-vision/internal/platform"
 )
 
 // Commands come exclusively from the local panel, never from tool results.
@@ -30,6 +31,9 @@ type command struct {
 	Panel         *captionState `json:"panel,omitempty"`
 	CaptionID     string        `json:"caption_id,omitempty"`
 	CaptionResult string        `json:"caption_result,omitempty"`
+	ScanID        uint64        `json:"scan_id,omitempty"`
+	Region        platform.Rect `json:"region,omitempty"`
+	After         uint64        `json:"after,omitempty"`
 }
 
 type previewResult struct {
@@ -320,9 +324,11 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 	var resumableWindow string
 	var recent recentQuestion
 	var stream *mcpserver.LiveStream
+	video := newVideoReader()
 	var streamStart, nextCheck time.Time
 	var currentFrame uint64
 	closeStream := func() {
+		video.cancel()
 		stream.Close()
 		stream = nil
 		streamStart, nextCheck, currentFrame = time.Time{}, time.Time{}, 0
@@ -521,6 +527,8 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 				active.progressed(time.Now(), emit)
 				emit(object{"type": "sequence_progress", "count": p.checked, "total": active.sequenceTotal})
 			}
+		case result := <-video.done:
+			video.complete(ctx, stream, result, emit)
 		case result := <-previews:
 			if active == nil && result.id == previewID && d.svc.Session.ObservationError() == nil && time.Now().Before(result.until) {
 				prepared = result
@@ -532,6 +540,10 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 		case c, ok := <-commands:
 			if !ok {
 				return nil
+			}
+			if c.Type == "video_text" || c.Type == "video_text_off" {
+				video.handle(ctx, stream, c, emit)
+				continue
 			}
 			if c.Type == "usage" {
 				usage.poll(l, time.Now(), true, emit)
@@ -553,6 +565,9 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 			// Captions are data for an existing request. They never enter
 			// shortcut parsing, user steering, approval or task creation.
 			if c.Type == "audio_update" || c.Type == "audio_off" {
+				if c.Type == "audio_off" {
+					video.cancel()
+				}
 				if active != nil && active.playback != nil && active.stream == stream && stream != nil {
 					if c.Type == "audio_off" {
 						active.playback = nil
@@ -1010,6 +1025,10 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 				}
 				if n.Tool == "vision_captions" {
 					call, why := t.captionCall(n.Arguments)
+					var event object
+					if why == "" {
+						event, why = d.captionEvent(t, call)
+					}
 					if why != "" {
 						if err := respond(p.ID, message(false, why)); err != nil {
 							return err
@@ -1023,7 +1042,8 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 					run, cancel := context.WithCancel(t.ctx)
 					j := &job{turn: t, id: p.ID, cancel: cancel, captionID: strconv.FormatUint(captionSequence, 10), captionAck: make(chan string, 1)}
 					t.job = j
-					emit(object{"type": "caption_request", "id": j.captionID, "mode": call.Mode, "position": call.Position, "revision": t.panel.Revision})
+					event["id"] = j.captionID
+					emit(event)
 					go func() {
 						result := captionResponse(run, j.captionAck)
 						select {

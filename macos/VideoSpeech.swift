@@ -34,10 +34,11 @@ struct VideoPhrases {
                 guard let end = token.last, ".!?".contains(end) else { return false }
                 return token.count > 2 && !["Mr.", "Mrs.", "Dr.", "Ms.", "e.g.", "i.e."].contains(token)
             }.map { $0 + 1 }
-            if boundary == nil && (tail.count >= 30 || tail.joined(separator: " ").count >= 360) {
-                let limit = min(words.count - 1, consumed + 25)
-                let start = min(consumed + 12, limit)
-                boundary = (start...limit).last(where: {
+            // Avoid retranslating an entire monologue every time ASR adds a
+            // few words. Prefer a clause break with several words of lookahead.
+            if boundary == nil && (tail.count >= 22 || tail.joined(separator: " ").count >= 320) {
+                let limit = min(words.count - 1, consumed + 19)
+                boundary = (min(consumed + 12, limit)...limit).last(where: {
                     $0 > consumed && (words[$0-1].hasSuffix(",") || joiners.contains(words[$0].lowercased()))
                 }) ?? limit
             }
@@ -126,7 +127,7 @@ final class EnglishVideoModel {
             let decoder = Decoder(model: model, handle: handle)
             // Supply a little leading context before the first live sample.
             // The first 1.28 s chunk then needs less real speech to decode.
-            _ = try decoder.acceptVideo([Int16](repeating: 0, count: 5120), level: 0)
+            _ = try decoder.acceptVideo([Int16](repeating: 0, count: 10240), level: 0)
             return decoder
         }
     }

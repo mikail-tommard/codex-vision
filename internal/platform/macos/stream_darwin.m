@@ -25,7 +25,7 @@ API_AVAILABLE(macos(12.3))
 - (void)start;
 - (void)close;
 - (int64_t)revision;
-- (int64_t)copyPixels:(uint8_t *)rgba length:(size_t)length stride:(int)stride;
+- (int64_t)copyPixels:(uint8_t *)rgba length:(size_t)length stride:(int)stride region:(const cv_capture_rect *)crop;
 @end
 
 @implementation CVPanelDisplay
@@ -145,8 +145,14 @@ API_AVAILABLE(macos(12.3))
     if (!CGRectEqualToRect(CGDisplayBounds(_display), _bounds)) return -2;
     @synchronized (self) { return _closed ? -labs(_failure) : _revision; }
 }
-- (int64_t)copyPixels:(uint8_t *)rgba length:(size_t)length stride:(int)stride {
+- (int64_t)copyPixels:(uint8_t *)rgba length:(size_t)length stride:(int)stride region:(const cv_capture_rect *)crop {
     size_t width = (size_t)_bounds.size.width, height = (size_t)_bounds.size.height;
+    if (crop) {
+        if (crop->x < 0 || crop->y < 0 || crop->width < 1 || crop->height < 1 ||
+            (size_t)crop->x + crop->width > width || (size_t)crop->y + crop->height > height) return -5;
+        width = crop->width;
+        height = crop->height;
+    }
     if (!rgba || !height || stride < 1 || (size_t)stride < width * 4 ||
         length < (height - 1) * (size_t)stride + width * 4) return -5;
     CVPixelBufferRef src;
@@ -161,6 +167,7 @@ API_AVAILABLE(macos(12.3))
         return -6;
     }
     vImage_Buffer from = {CVPixelBufferGetBaseAddress(src), height, width, CVPixelBufferGetBytesPerRow(src)};
+    if (crop && from.data) from.data = (uint8_t *)from.data + crop->y * from.rowBytes + (size_t)crop->x * 4;
     vImage_Buffer to = {rgba, height, width, (size_t)stride};
     const uint8_t channels[4] = {2, 1, 0, 3};
     vImage_Error error = from.data ? vImagePermuteChannels_ARGB8888(&from, &to, channels, kvImageNoFlags) : -1;
@@ -193,7 +200,15 @@ int64_t cv_stream_revision(void *token) {
 int64_t cv_stream_copy(void *token, unsigned char *rgba, size_t length, int stride) {
     @autoreleasepool {
         if (@available(macOS 12.3, *)) {
-            return [(__bridge CVPanelDisplay *)token copyPixels:rgba length:length stride:stride];
+            return [(__bridge CVPanelDisplay *)token copyPixels:rgba length:length stride:stride region:NULL];
+        }
+        return -1;
+    }
+}
+int64_t cv_stream_crop(void *token, cv_capture_rect region, unsigned char *rgba, size_t length, int stride) {
+    @autoreleasepool {
+        if (@available(macOS 12.3, *)) {
+            return [(__bridge CVPanelDisplay *)token copyPixels:rgba length:length stride:stride region:&region];
         }
         return -1;
     }

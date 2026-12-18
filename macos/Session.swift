@@ -74,21 +74,23 @@ enum ScreenRequest {
 struct CommandIntent {
     private let words: String
     private let listening: Bool
+    private let spoken: Bool
     let media: MediaRequest?
     let captions: CaptionRequest?
     let screen: ScreenRequest
 
-    init(_ text: String, listening: Bool) {
+    init(_ text: String, listening: Bool, spoken: Bool = false) {
         words = text
         self.listening = listening
+        self.spoken = spoken
         media = MediaRequest.parse(text, listening: listening)
-        captions = CaptionRequest.parse(text, listening: listening)
+        captions = CaptionRequest.parse(text, listening: listening, spoken: spoken)
         screen = ScreenRequest.parse(text)
     }
 
     func finalized(_ text: String, listening: Bool) -> CommandIntent {
         if matches(text, listening: listening) { return self }
-        return CommandIntent(text, listening: listening)
+        return CommandIntent(text, listening: listening, spoken: spoken)
     }
 
     func matches(_ text: String, listening: Bool) -> Bool {
@@ -138,6 +140,9 @@ struct Event: Decodable {
     let type: String
     var id, name, text, mode: String?
     var position: String?
+    var x, y: Int?
+    var scan_id: UInt64?
+    var labels: [VideoLine]?
     var revision: UInt64?
     var marks: [Hint]?
     var count, total: Int?
@@ -180,7 +185,17 @@ final class Session {
         self.executable = executable
     }
 
-    static let project = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
+    // Both bin/App.app and bin/live-build/App.app belong to the same
+    // project. A staged build must use the same local read limits.
+    static func projectFolder(for app: URL) -> URL {
+        let folder = app.deletingLastPathComponent()
+        let parent = folder.deletingLastPathComponent()
+        if folder.lastPathComponent == "live-build", parent.lastPathComponent == "bin" {
+            return parent.deletingLastPathComponent()
+        }
+        return parent
+    }
+    static let project = projectFolder(for: Bundle.main.bundleURL)
     static var config: String? {
         if let configured = ProcessInfo.processInfo.environment["CODEX_VISION_CONFIG"], !configured.isEmpty {
             return configured
@@ -205,7 +220,7 @@ final class Session {
         self.guide = guide
         let task = Process(), input = Pipe(), output = Pipe()
         task.executableURL = appURL.appendingPathComponent("Contents/Helpers/vision-session")
-        task.currentDirectoryURL = appURL.deletingLastPathComponent().deletingLastPathComponent()
+        task.currentDirectoryURL = Self.projectFolder(for: appURL)
         var args = ["--codex", executable ?? Session.cli ?? ""]
         if mock { args.append("--mock") }
         if !guide { args.append("--assist") }
@@ -330,6 +345,22 @@ final class Session {
 
     func stopAudio() {
         if ready { send(Data("{\"type\":\"audio_off\"}\n".utf8)) }
+    }
+
+    func scanVideo(_ region: NSRect, id: UInt64, after: UInt64) -> Bool {
+        guard ready, let top = NSScreen.screens.first?.frame.maxY else { return false }
+        let crop = ["x": Int(region.minX), "y": Int(top - region.maxY),
+                    "width": Int(region.width), "height": Int(region.height)]
+        let command: [String: Any] = ["type": "video_text", "scope": "desktop", "live": true,
+                                      "scan_id": id, "after": after, "region": crop]
+        guard var line = try? JSONSerialization.data(withJSONObject: command) else { return false }
+        line.append(10)
+        send(line)
+        return true
+    }
+
+    func stopVideoText() {
+        if ready { send(Data("{\"type\":\"video_text_off\"}\n".utf8)) }
     }
 
     func captionResult(id: String, result: String) {

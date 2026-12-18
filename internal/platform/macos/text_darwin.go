@@ -47,6 +47,35 @@ func (*Desktop) LocateImageText(ctx context.Context, im image.Image, text string
 	return findText(ctx, im, text)
 }
 
+func (*Desktop) ReadVideoText(ctx context.Context, im *image.RGBA) ([]platform.VideoTextLine, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	width, height := im.Bounds().Dx(), im.Bounds().Dy()
+	if width <= 0 || height <= 0 || width > 12_000_000/height || im.Stride < width*4 ||
+		len(im.Pix) < (height-1)*im.Stride+width*4 {
+		return nil, errors.New("invalid player crop")
+	}
+	var lines [32]C.cv_video_line
+	n := int(C.cv_video_text((*C.uchar)(unsafe.Pointer(&im.Pix[0])), C.int(width), C.int(height),
+		C.int(im.Stride), &lines[0], C.int(len(lines))))
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if n < 0 || n > len(lines) {
+		return nil, errors.New("video text unavailable")
+	}
+	out := make([]platform.VideoTextLine, 0, n)
+	for i := range n {
+		b := lines[i].bounds
+		out = append(out, platform.VideoTextLine{
+			Bounds: platform.Rect{X: int(b.x), Y: int(b.y), Width: int(b.width), Height: int(b.height)},
+			Text:   C.GoString(&lines[i].text[0]),
+		})
+	}
+	return out, nil
+}
+
 func findText(ctx context.Context, im image.Image, text string) (platform.Rect, error) {
 	width, height := im.Bounds().Dx(), im.Bounds().Dy()
 	if width <= 0 || height <= 0 || width > 12_000_000/height || len(text) > 256 || strings.TrimSpace(text) == "" || strings.IndexByte(text, 0) >= 0 {

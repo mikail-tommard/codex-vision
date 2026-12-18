@@ -1,15 +1,18 @@
 import AppKit
 
-// Keep newly confirmed words in order. A long result is paged from its
-// beginning instead of truncating the words the user has not yet read.
+// One live draft per phrase. Corrections replace that draft in place.
+// Only an unseen long final needs paging. The transcript keeps every final.
 struct TranslationPages {
-    private struct Chunk {
+    private struct Chunk: Equatable {
         let id: Int
         var text: String
-        var draft: Bool
+        let draft: Bool
     }
-    private var seen = [Int: String]()
+    private var seen = [Int: Chunk]()
     private var queue = [Chunk]()
+    private var displayedDraft: Int?
+    private var correctedDraft = false
+    private var newest = 0
     var pending: Bool { !queue.isEmpty }
     var count: Int { queue.count }
 
@@ -17,23 +20,37 @@ struct TranslationPages {
         let ids = Set(transcript.lines.map(\.id))
         seen = seen.filter { ids.contains($0.key) }
         queue.removeAll { !ids.contains($0.id) }
-        for line in transcript.lines {
-            let previous = seen[line.id] ?? ""
-            seen[line.id] = line.text
-            let delta = line.text.hasPrefix(previous) ? String(line.text.dropFirst(previous.count)) : line.text
-            if queue.last?.id == line.id {
-                queue[queue.count - 1].text += delta
-                queue[queue.count - 1].draft = line.draft
-            } else if delta.contains(where: { $0.isLetter || $0.isNumber }) {
-                let part = delta.drop(while: { $0.isWhitespace || ",.;:!?".contains($0) })
-                queue.append(Chunk(id: line.id, text: String(part), draft: line.draft))
-            }
+        // Moving from the history card to the strip must not replay a minute.
+        if newest == 0 { newest = transcript.lines.last?.id ?? 0 }
+        for line in transcript.lines where line.id >= newest {
+            let chunk = Chunk(id: line.id, text: line.text, draft: line.draft)
+            guard seen[line.id] != chunk else { continue }
+            seen[line.id] = chunk
+            newest = line.id
+            if let index = queue.firstIndex(where: { $0.id == line.id }) { queue[index] = chunk }
+            else { queue.append(chunk) }
         }
+    }
+
+    func delay(after text: String, elapsed: TimeInterval) -> TimeInterval {
+        guard let first = queue.first, displayedDraft != first.id else { return 0 }
+        // Most of a corrected sentence was already visible while spoken.
+        // Don't make the next speaker wait to reread the entire sentence.
+        let duration = correctedDraft ? 0.60 : min(1.8, max(0.55, Double(text.count) / 30))
+        let limit = queue.count > 2 ? 0.4 : queue.count > 1 ? 0.75 : duration
+        return max(0, min(limit, duration) - elapsed)
     }
 
     mutating func next(fits: (String) -> Bool) -> String? {
         guard !queue.isEmpty else { return nil }
         var chunk = queue.removeFirst()
+        let revision = chunk.id == displayedDraft
+        displayedDraft = chunk.draft ? chunk.id : nil
+        correctedDraft = revision && !chunk.draft
+        if revision || chunk.draft {
+            // The strip keeps the newest two lines of a rolling sentence.
+            return chunk.text + (chunk.draft ? "…" : "")
+        }
         var words = chunk.text.split(separator: " ")
         var n = words.count
         while n > 1 && !fits(words.prefix(n).joined(separator: " ") + "…") { n -= 1 }
@@ -48,7 +65,7 @@ struct TranslationPages {
             chunk.text = words.joined(separator: " ")
         }
         if !chunk.text.isEmpty { queue.insert(chunk, at: 0) }
-        if chunk.draft || !chunk.text.isEmpty {
+        if !chunk.text.isEmpty {
             if let end = page.last, ",;:".contains(end) { page.removeLast() }
             return page + "…"
         }
@@ -149,15 +166,26 @@ final class SubtitleStrip: FloatingPanel {
         if case .translation = source, latest != nil {
             layout = (placement, avoiding)
             pages.receive(transcript)
-            if reading == nil { advance(source) }
+            schedule(source)
             return
         }
         let phrase = latest.map { $0.text + ($0.draft ? "…" : "") } ?? source.waiting
         present(phrase, time: latest?.heardAt, source: source, placement: placement, avoiding: avoiding)
     }
 
-    private func advance(_ source: CaptionSource) {
+    private func schedule(_ source: CaptionSource) {
+        reading?.invalidate()
         reading = nil
+        guard pages.pending else { return }
+        let elapsed = self.source == source ? ProcessInfo.processInfo.systemUptime - (lastTime ?? 0) : .infinity
+        let wait = pages.delay(after: last, elapsed: elapsed)
+        if wait < 0.01 { advance(source); return }
+        reading = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in
+            self?.advance(source)
+        }
+    }
+
+    private func advance(_ source: CaptionSource) {
         guard let (placement, avoid) = layout, pages.pending else { return }
         let (width, font, attributes) = Self.style(placement, waiting: false)
         let height = ceil(NSLayoutManager().defaultLineHeight(for: font)) * 2 + 3
@@ -166,10 +194,7 @@ final class SubtitleStrip: FloatingPanel {
                 options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attributes).height <= height
         }) else { return }
         present(phrase, time: ProcessInfo.processInfo.systemUptime, source: source, placement: placement, avoiding: avoid)
-        let duration = min(3.8, max(1.35, Double(phrase.count) / (pages.count > 1 ? 25 : 19)))
-        reading = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
-            self?.advance(source)
-        }
+        schedule(source)
     }
 
     private func present(_ phrase: String, time: TimeInterval?, source: CaptionSource,

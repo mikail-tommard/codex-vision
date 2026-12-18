@@ -7,8 +7,8 @@
     <key>CFBundleIdentifier</key><string>local.codexvision.panel</string>
     <key>CFBundleExecutable</key><string>Codex Vision</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.7.0</string>
-    <key>CFBundleVersion</key><string>27</string>
+    <key>CFBundleShortVersionString</key><string>1.8.0</string>
+    <key>CFBundleVersion</key><string>29</string>
     <key>CFBundleIconFile</key><string>Vision</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>

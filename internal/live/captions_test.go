@@ -12,6 +12,60 @@ func captionPanel(mode string) *captionState {
 		English: true, Russian: true, ToRussian: true, ToEnglish: true}
 }
 
+func TestCaptionFreePlacement(t *testing.T) {
+	d, f := streamDesktop(t)
+	ctx := t.Context()
+	st, err := d.svc.OpenLiveStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	shot, err := st.Snapshot(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := &turn{ctx: ctx, panel: captionPanel("translate_ru"), scope: "desktop", snapshot: shot, requestText: "перенеси перевод под заголовок"}
+	move := func(position string, x, y int, view string) (object, string) {
+		c, why := task.captionCall(raw(object{"mode": "move", "position": position, "x": x, "y": y, "view_id": view, "request_quote": task.requestText}))
+		if why != "" {
+			return nil, why
+		}
+		return d.captionEvent(task, c)
+	}
+	f.source.revision.Store(2)
+	v, why := move("point", 100, 110, shot.ID)
+	if why != "" || v["x"] != -220 || v["y"] != 110 || v["position"] != "desktop_point" || len(f.Actions) > 0 {
+		t.Fatal("wrong desktop coordinate conversion", v, why)
+	}
+	for _, invalid := range []struct {
+		p    string
+		x, y int
+		view string
+	}{
+		{"point", -1, 10, shot.ID}, {"point", shot.View.Width, 20, shot.ID}, {"point", 0, 0, ""}, {"point", 3, 3, "other"},
+		{"offset", 9000, 0, ""}, {"offset", 0, 0, ""}, {"percent", 89, 101, ""}, {"percent", 10, 8, shot.ID},
+		{"desktop_point", 0, 0, ""}, {"top", 20, 20, ""},
+	} {
+		if _, why := move(invalid.p, invalid.x, invalid.y, invalid.view); why == "" {
+			t.Fatal("unsafe placement", invalid)
+		}
+	}
+	for _, valid := range []string{"offset", "percent"} {
+		if _, why := move(valid, 0, 50, ""); why != "" {
+			t.Fatal(why)
+		}
+	}
+	task.scope = "mock-window"
+	if _, why := move("point", 10, 20, shot.ID); why == "" {
+		t.Fatal("placement outside scope")
+	}
+	task.scope = "desktop"
+	f.changedLayout.Store(true)
+	if _, why := move("point", 10, 20, shot.ID); why == "" {
+		t.Fatal("stale display geometry")
+	}
+}
+
 func TestCaptionAuthority(t *testing.T) {
 	human := "Во время ролика пиши поверх него что говорят по-русски"
 	quote := "пиши поверх него что говорят по-русски"

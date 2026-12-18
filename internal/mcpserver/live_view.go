@@ -27,12 +27,23 @@ func (s *Service) LiveViewInWindow(viewID, windowID string) bool {
 // OverlayView rejects drawings over a replaced window or a stale image.
 // The panel never obtains a native window handle.
 func (s *Service) OverlayView(ctx context.Context, id string) (LiveView, error) {
+	return s.overlayGeometry(ctx, id, true)
+}
+
+// CaptionPlacement uses only the coordinate system of a visible foreground
+// image. Animation within the same player must not block positioning text.
+// This does not create an action view or relax any input or drawing guard.
+func (s *Service) CaptionPlacement(ctx context.Context, id string) (LiveView, error) {
+	return s.overlayGeometry(ctx, id, false)
+}
+
+func (s *Service) overlayGeometry(ctx context.Context, id string, still bool) (LiveView, error) {
 	v, err := s.liveView(ctx)
 	if err != nil {
 		return LiveView{}, err
 	}
 	if v.ID != id || v.ImageWidth <= 0 || v.ImageHeight <= 0 ||
-		v.ImageSequence != s.Observer.Status().Sequence || !v.Region.Includes(v.ImageBounds) {
+		(still && v.ImageSequence != s.Observer.Status().Sequence) || !v.Region.Includes(v.ImageBounds) {
 		return LiveView{}, errors.New("stale annotation image; call desktop_observe")
 	}
 	return LiveView{v.ImageBounds, v.ImageWidth, v.ImageHeight}, nil

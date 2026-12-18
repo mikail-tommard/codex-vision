@@ -77,6 +77,10 @@ func diagnosticReason(message string) string {
 		return "invalid_wait_arguments"
 	case strings.Contains(s, "permission") || strings.Contains(s, "approval") || strings.Contains(s, "allowlist"):
 		return "permission_denied"
+	case strings.Contains(s, "stale view: click target changed"):
+		return "click_target_changed"
+	case strings.Contains(s, "visual state changed"):
+		return "visual_state_changed"
 	case strings.Contains(s, "stale") || strings.Contains(s, "expired") || strings.Contains(s, "consumed"):
 		return "stale_reference"
 	default:

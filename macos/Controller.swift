@@ -5,6 +5,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     private let voice = Voice()
     private let computerAudio = ComputerAudio()
     private let translator = LiveTranslation()
+    private let videoLabels = VideoLabels()
+    private let videoPicker = VideoPicker()
+    private var videoApplication: NSRunningApplication?
+    private var translateVideoText = false
     private let notes = MediaNotes()
     private let factCheck = MediaTask()
     private var lastClaim: PlaybackTranscript?
@@ -109,8 +113,34 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             if problem || (!self.panel.busy && !self.checking) { self.panel.display(message, kind: problem ? .warning : .plain) }
         }
         computerAudio.onState = { [weak self] state in self?.playbackChanged(state) }
+        videoLabels.onScan = { [weak self] crop, id, revision in
+            guard let self, self.panel.live == .running, self.scope == "desktop", self.panel.isVisible,
+                  self.panel.playback == .listening, self.translateVideoText, self.captionsEnabled,
+                  self.translation == .toRussian, self.dictation == nil else { return false }
+            return self.session.scanVideo(crop, id: id, after: revision)
+        }
+        videoLabels.onCancel = { [weak self] in self?.session.stopVideoText() }
+        videoLabels.onNeeded = { [weak self] labels in
+            self?.translator.setLabels(labels)
+            if !labels.isEmpty { self?.renderCaptions() }
+        }
+        videoLabels.onMissing = { [weak self] in
+            self?.warning("Перевожу речь. Для надписей скажите «Выбери область видео» и обведите плеер мышью.")
+        }
+        videoLabels.onUnavailable = { [weak self] in
+            self?.warning("Перевожу речь. Не удалось прочитать кадр для надписей. Проверьте область видео и лимиты чтения в конфиге.")
+        }
+        videoPicker.onFinish = { [weak self] rect in
+            guard let self else { return }
+            if let rect {
+                self.panel.clearMessage()
+                self.setVideoArea(rect)
+            } else if self.translateVideoText { self.renderCaptions() }
+        }
+        translator.onLabel = { [weak self] original, text in self?.videoLabels.accept(original, text) }
         translator.onChange = { [weak self] in self?.renderCaptions() }
         translator.onFailure = { [weak self] in
+            self?.setVideoText(false)
             self?.translation = nil
             self?.renderCaptions()
             self?.warning("Перевод недоступен. Показываю оригинал на языке видео.")
@@ -206,6 +236,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                 return window.frame.insetBy(dx: -10, dy: -10)
             }
         }
+        videoLabels.obstacles = overlay.obstacles
         let saved = settings.string(forKey: "panelShortcut").flatMap(PanelShortcut.init(stored:))
         let registered = shortcuts.configure(saved)
         shortcuts.install()
@@ -229,6 +260,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        setVideoText(false)
+        videoPicker.finish()
         cancelCheck()
         notes.closeLocally()
         computerAudio.stop()
@@ -268,7 +301,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         }
     }
 
-    @objc private func appChanged() { cancelPreview(); overlay.clear() }
+    @objc private func appChanged() { cancelPreview(); overlay.clear(); videoLabels.focusChanged() }
     @objc private func suspend() { hide() }
 
     private func toggle() {
@@ -282,6 +315,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     }
 
     private func hide() {
+        setVideoText(false)
+        videoPicker.finish()
+        panel.videoPlacement.pinVideo(nil)
+        videoApplication = nil
         reposition?.invalidate()
         permissionCheck?.invalidate()
         stop()
@@ -310,7 +347,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
               MicrophoneCommand.parse(phrase) == nil else { return }
         // Prepare routing even with LIVE running or while correcting a task.
         // This does not start a turn, capture an image or change any settings.
-        draftIntent = CommandIntent(phrase, listening: panel.playback == .listening)
+        draftIntent = CommandIntent(phrase, listening: panel.playback == .listening, spoken: true)
         guard (scope.isEmpty || scope == "desktop"), !panel.busy else { return }
         let id = previewID
         previewTimer = Timer.scheduledTimer(withTimeInterval: voice.rapid ? 0.04 : 0.10, repeats: false) { [weak self] _ in
@@ -443,7 +480,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
 
     private func submit(_ text: String, routed: Bool = false, resume: Bool = false, spoken: Bool = false) {
         permissionCheck?.invalidate()
-        let draft = draftIntent
+        let draft = spoken ? draftIntent : nil
         let prepared = spoken && quick && !panel.busy && draft?.matches(text, listening: panel.playback == .listening) == true
             ? previewID : 0
         cancelPreview()
@@ -473,7 +510,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         }
         invalidateCaptionRequest()
         let listening = panel.playback == .listening
-        let intent = draft?.finalized(text, listening: listening) ?? CommandIntent(text, listening: listening)
+        let intent = draft?.finalized(text, listening: listening) ?? CommandIntent(text, listening: listening, spoken: spoken)
         if let request = intent.media,
            request != .followupSources || lastClaim != nil {
             if holding {
@@ -640,6 +677,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     }
 
     private func handle(_ e: Event) {
+        if e.type == "video_text" {
+            if let id = e.scan_id { videoLabels.receive(id: id, revision: e.revision ?? 0, lines: e.labels) }
+            return
+        }
         if cancelling && !["done","stopped","fatal","error","warning","unresponsive"].contains(e.type) { return }
         switch e.type {
         case "live_ready":
@@ -873,7 +914,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         }
     }
 
-    private func enablePlayback(show: Bool = false, translate pair: VideoTranslation? = nil, afterApproval: String? = nil) {
+    private func enablePlayback(show: Bool = false, translate pair: VideoTranslation? = nil,
+                                videoText: Bool = false, afterApproval: String? = nil) {
         guard !panel.busy, listing == nil, panel.playback == .off, panel.live != .starting else { return }
         panel.show()
         let selected = pair?.source ?? playbackLanguage
@@ -894,7 +936,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             : "Управление Mac останется включённым. Вопросы о речи получают только расшифровку за последнюю минуту в отдельном диалоге без управления."
         let microphone = voice.requested && !voice.dictating && OfflineSpeech.available(voice.language)
             ? "Включённый микрофон продолжит работу. Через колонки речь из видео может попасть в команды." : "Микрофон не требуется."
-        let display = show ? "Покажу запрошенные субтитры." : "Текст и перевод появятся только по вашей команде."
+        let display = videoText ? "Переведу речь и английские надписи в области видео на этом Mac." :
+            (show ? "Покажу запрошенные субтитры." : "Текст и перевод появятся только по вашей команде.")
         voice.pauseForPlaybackConsent()
         defer { if panel.playback == .off { voice.finishPlaybackConsent() } }
         guard approve("Слышать звук компьютера?",
@@ -907,6 +950,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         playbackLanguage = selected
         if pair != nil { settings.set(selected, forKey: "playbackLanguage") }
         captionsEnabled = show
+        setVideoText(videoText)
         waitingForLive = afterApproval
         panel.playback = .starting
         if panel.live == .running { startPlayback() }
@@ -934,6 +978,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             renderCaptions()
             resumeWaitingCommand()
         case .off:
+            setVideoText(false)
+            videoPicker.finish()
+            panel.videoPlacement.pinVideo(nil)
+            videoApplication = nil
             if panel.isVisible && panel.live == .running { voice.finishPlaybackConsent() }
             invalidateCaptionRequest()
             cancelCheck()
@@ -989,6 +1037,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         panel.releaseFocus()
         panel.clearMessage()
         cancelPreview()
+        videoLabels.stop()
         translator.stop()
         panel.dictating = true
         if let position = position { panel.microphonePlacement.choose(position) }
@@ -1013,21 +1062,21 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                      visible: captionsEnabled, language: playbackLanguage, pair: translation,
                      position: panel.videoPlacement.position, english: OfflineSpeech.available("en-US"),
                      russian: OfflineSpeech.available("ru-RU"), toRussian: translator.available(.toRussian),
-                     toEnglish: translator.available(.toEnglish))
+                     toEnglish: translator.available(.toEnglish), videoText: translateVideoText && dictation == nil)
     }
 
     private func handleCaptionRequest(_ event: Event) -> String {
         guard panel.isVisible, panel.busy, !cancelling, !holding, !voice.dictating,
               panel.playback != .starting, panel.live != .starting, event.revision == captionRevision,
               let mode = event.mode, let position = event.position,
-              let request = CaptionRequest.fromPanelTool(mode: mode, placement: position)
+              let request = CaptionRequest.fromPanelTool(mode: mode, placement: position, x: event.x, y: event.y)
         else { return "stale" }
         let decision = captionState.decision(request, notes: notes.recording || notes.saving)
         switch decision {
         case .apply:
             // LIVE and computer audio are already authorized. Only change
             // presentation. Do not send the video speech through submit().
-            setCaptions(request)
+            guard setCaptions(request) else { return "stale" }
             if case .translate(let pair) = request.action, translator.pair != pair { return "unavailable" }
             return "applied"
         case .consent, .switching:
@@ -1040,81 +1089,123 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         return decision.rawValue
     }
 
-    private func setCaptions(_ request: CaptionRequest) {
+    private func setVideoText(_ enabled: Bool) {
+        translateVideoText = enabled
+        if !enabled {
+            videoLabels.stop()
+            translator.setLabels([])
+        }
+    }
+
+    private func setVideoArea(_ rect: NSRect?) {
         invalidateCaptionRequest()
+        videoLabels.stop()
+        videoApplication = NSWorkspace.shared.frontmostApplication
+        panel.videoPlacement.pinVideo(rect)
+        if captionsEnabled { renderCaptions() }
+    }
+
+    @discardableResult
+    private func setCaptions(_ request: CaptionRequest) -> Bool {
+        invalidateCaptionRequest()
+        let current = panel.strip?.frame ?? panel.captionCard?.frame
         switch request.action {
+        case .selectVideo:
+            guard !voice.dictating else { return false }
+            videoLabels.stop()
+            panel.releaseFocus()
+            videoPicker.show()
+            return true
+        case .hideLabels:
+            setVideoText(false)
+            return true
         case .listen:
             cancelCheck()
             if notes.recording { notes.finish() }
             if voice.dictating { voice.stop() }
             if panel.playback == .off { enablePlayback() }
             else { setCaptions(.hide) }
-            return
+            return true
         case .microphone:
             beginDictation(request.position)
-            return
+            return true
         case .moveReply:
             if let position = request.position {
                 panel.replyPlacement.choose(position)
                 panel.placeFeedback()
             }
-            return
+            return true
         case .move:
-            if let position = request.position {
-                panel.captionPlacement.choose(position)
-                renderCaptions(expanded: false)
+            guard panel.captionPlacement.choose(request, current: current) else {
+                warning("Точка за пределами экрана. Укажите место курсором или в процентах.")
+                return false
             }
-            return
+            renderCaptions(expanded: false)
+            return true
         case .hide:
+            setVideoText(false)
             captionsEnabled = false
             translation = nil
             translator.stop()
             if voice.dictating { voice.stop() }
             panel.clearCaptions()
-            return
+            return true
         case .history:
             captionsEnabled = true
             renderCaptions(expanded: true)
-            return
+            return true
         case .show, .original, .translate: break
         }
         let pair: VideoTranslation?
         if case .translate(let requested) = request.action {
             guard translator.available(requested) && OfflineSpeech.available(requested.source) else {
                 warning("Для перевода нужна сборка с локальными моделями --offline-translation.")
-                return
+                return false
             }
             pair = requested
         } else {
             pair = nil
         }
-        if request.action == .original && panel.playback == .off { return }
-        if let position = request.position { panel.videoPlacement.choose(position) }
-        if panel.playback == .off {
-            guard !panel.busy else { warning("Включите звук видео после завершения задачи."); return }
-            enablePlayback(show: true, translate: pair)
-            return
+        if request.action == .original && panel.playback == .off { return false }
+        guard panel.videoPlacement.choose(request, current: current) else {
+            warning("Точка за пределами экрана. Укажите место курсором или в процентах.")
+            return false
         }
-        guard panel.playback == .listening else { return }
+        if request.videoText && panel.videoPlacement.fixedVideo == nil {
+            videoLabels.stop()
+            videoApplication = NSWorkspace.shared.frontmostApplication
+        }
+        if panel.playback == .off {
+            guard !panel.busy else { warning("Включите звук видео после завершения задачи."); return false }
+            enablePlayback(show: true, translate: pair, videoText: request.videoText)
+            return panel.playback != .off
+        }
+        guard panel.playback == .listening else { return false }
         let selected = pair?.source ?? playbackLanguage
         guard selected == playbackLanguage || !panel.busy else {
             warning("Сменить язык видео можно после завершения задачи.")
-            return
+            return false
         }
         if voice.dictating { voice.stop() }
         if pair != nil { settings.set(selected, forKey: "playbackLanguage") }
         if selected != playbackLanguage {
+            let fixed = panel.videoPlacement.fixedVideo, owner = videoApplication
             stopPlayback()
+            if let fixed { panel.videoPlacement.pinVideo(fixed) }
+            videoApplication = owner
+            setVideoText(request.videoText)
             playbackLanguage = selected
             captionsEnabled = true
             translation = pair
             startPlayback()
         } else {
+            setVideoText(request.videoText)
             captionsEnabled = true
             if pair != translation { translator.stop() }
             translation = pair
             renderCaptions(expanded: false)
         }
+        return true
     }
 
     private func renderCaptions(expanded: Bool? = nil) {
@@ -1126,9 +1217,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         if let pair = translation {
             translator.start(pair)
             guard translation == pair else { return }
-            let display = translator.render(transcript)
+            let display = translator.render(transcript, preview: true)
             guard translation == pair else { return }
             panel.showCaptions(display, source: .translation(pair), expanded: expanded)
+            if translateVideoText && pair == .toRussian && !videoPicker.active && panel.live == .running {
+                let placement = panel.videoPlacement
+                videoLabels.start(fixed: placement.fixedVideo, application: videoApplication,
+                                  cursor: placement.position.followsPlayer ? placement.anchor.pointer : NSEvent.mouseLocation)
+            }
         } else {
             panel.showCaptions(transcript, expanded: expanded)
         }
@@ -1342,9 +1438,17 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         item("Субтитры на языке видео", "original", checked: panel.playback == .listening &&
              captionsEnabled && !voice.dictating && translation == nil, enabled: panel.playback != .starting, in: captions)
         for pair in VideoTranslation.allCases {
-            item(pair.name, "translate-" + pair.rawValue, checked: !voice.dictating && captionsEnabled && translation == pair,
+            item(pair.name, "translate-" + pair.rawValue, checked: !voice.dictating && captionsEnabled && !translateVideoText && translation == pair,
                  enabled: translator.available(pair) && panel.playback != .starting &&
                     (!panel.busy || playbackLanguage == pair.source), in: captions)
+        }
+        item("Английская речь и надписи → русский", "videoText", checked: translateVideoText && !voice.dictating,
+             enabled: translator.available(.toRussian) && panel.playback != .starting &&
+                (!panel.busy || playbackLanguage == "en-US"), in: captions)
+        item("Выбрать область видео…", "videoRegion", checked: panel.videoPlacement.fixedVideo != nil,
+             enabled: !voice.dictating && panel.playback != .starting, in: captions)
+        if panel.videoPlacement.fixedVideo != nil {
+            item("Находить плеер автоматически", "autoVideo", in: captions)
         }
         let placement = submenu("Где показывать текст")
         for position in CaptionPosition.allCases {
@@ -1528,6 +1632,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         case "sources": handleMedia(.sources)
         case "dictate": if voice.dictating { voice.stop() } else { beginDictation(nil) }
         case "original": setCaptions(.show)
+        case "videoText":
+            setCaptions(translateVideoText ? CaptionRequest(.hideLabels) :
+                CaptionRequest(.translate(.toRussian), .nearVideo, videoText: true))
+        case "videoRegion": setCaptions(CaptionRequest(.selectVideo))
+        case "autoVideo": setVideoArea(nil)
         case "subtitleToggle":
             if captionsEnabled { setCaptions(.hide) }
             else { setCaptions(.show) }
@@ -1602,6 +1711,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                     playbackUpdate?.invalidate()
                     playbackUpdate = nil
                     panel.releaseFocus()
+                    videoLabels.stop()
                     session.close()
                     connected = false
                     panel.guide = guide

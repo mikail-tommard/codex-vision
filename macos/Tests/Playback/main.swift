@@ -62,7 +62,12 @@ let languages = ["ru-RU", "en-US"]
 let commands: [String: CaptionRequest] = [
     "captions": .show, "subtitles": CaptionRequest(.show, .video), "dictate": CaptionRequest(.microphone),
     "place": CaptionRequest(.move, .bottomRight), "combined": CaptionRequest(.microphone, .bottomRight),
-    "translate": CaptionRequest(.translate(.toRussian)), "quiet": .hide
+    "translate": CaptionRequest(.translate(.toRussian)), "quiet": .hide,
+    "translate-all": CaptionRequest(.translate(.toRussian), .nearVideo, videoText: true),
+    "translate-speech": CaptionRequest(.translate(.toRussian), .nearVideo),
+    "translate-here": CaptionRequest(.move, .cursor),
+    "translate-move": CaptionRequest(.move, target: .offset(0, -30)),
+    "translate-labels": CaptionRequest(.translate(.toRussian), .nearVideo, videoText: true)
 ]
 let mediaCommands: [String: MediaRequest] = ["notes": .startNotes, "finish": .finishNotes]
 var generated = PlaybackTranscript(language: "en-US")
@@ -72,10 +77,11 @@ for sample in languages + commands.keys.sorted() + mediaCommands.keys.sorted() +
     let model = try OfflineSpeech(language: language, contents: contents)
     let source = try AVAudioFile(forReading: samples.appendingPathComponent(sample + ".aiff"))
     let stream = try model.stream(rate: source.processingFormat.sampleRate, rapid: command)
+    if sample.hasPrefix("translate-") { try stream.primeMicrophone() }
     let chunk = AVAudioPCMBuffer(pcmFormat: source.processingFormat, frameCapacity: 1024)!
     var recognized = ""
     func accept(_ pcm: [Int16], _ level: CGFloat) throws {
-        if let result = try stream.process(pcm, level: level, segmentLimit: 12), result.complete {
+        if let result = try stream.process(pcm, level: level, segmentLimit: 12, command: sample.hasPrefix("translate-")), result.complete {
             recognized += " " + result.text
             if language == "en-US" {
                 generated.append(result.text, complete: true, now: ProcessInfo.processInfo.systemUptime)
@@ -103,7 +109,7 @@ for sample in languages + commands.keys.sorted() + mediaCommands.keys.sorted() +
         continue
     }
     if let expected = commands[sample] {
-        check(CaptionRequest.parse(recognized, listening: true) == expected, "caption command misheard: \(recognized)")
+        check(CommandIntent(recognized, listening: true, spoken: true).captions == expected, "caption command misheard: \(recognized)")
         print("Locally routed spoken command: \(sample)")
         continue
     }
@@ -127,6 +133,8 @@ if canTranslate {
         source.append(phrase, complete: false, now: 2)
         _ = translator.render(source)
         check(spin(12) { updates >= 2 } && output.lines.isEmpty, "unconfirmed first guess on screen")
+        let preview = translator.render(source, preview: true)
+        check(preview.lines.last?.draft == true && !preview.readable.isEmpty, "missing early optional translation")
         for i in 1...40 {
             source.append(phrase + " " + String(i), complete: false, now: 3)
             _ = translator.render(source)
@@ -139,10 +147,21 @@ if canTranslate {
         }, "stale translated draft")
         check(source.readable == phrase && output.language == pair.target, "changed original transcript")
         print("Offline \(pair.rawValue) revision: \(output.readable)")
+        var labels = [String]()
+        translator.onLabel = { original, translation in
+            check(output.lines.count == 7 && !output.lines.contains(where: \.draft), "OCR delayed speech")
+            check(original == "Good morning" && translation.lowercased().contains("утро"), "wrong video label")
+            labels.append(original)
+        }
+        translator.setLabels(["Stale frame"])
+        translator.setLabels(["Good morning", "Good morning"])
         for i in 1...6 { source.append(phrase, complete: true, now: Double(4+i)) }
         output = translator.render(source)
         check(spin(12) { output.lines.map(\.id) == Array(1...7) && !output.lines.contains(where: \.draft) },
               "dropped lines in a burst")
+        if pair == .toRussian { check(spin(8) { labels == ["Good morning"] }, "video label was not translated") }
+        else { check(labels.isEmpty, "OCR sent to wrong translator") }
+        translator.onLabel = { _, _ in }
         source.expire(now: 71)
         check(translator.render(source).lines.isEmpty, "expired translation")
         translator.stop()

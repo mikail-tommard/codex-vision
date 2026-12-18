@@ -200,32 +200,64 @@ func (d *Desktop) panelTool(ctx context.Context, name string, raw json.RawMessag
 	if !small && !timedOut {
 		return r
 	}
-	// The original view was consumed. Make one independent, pinned
-	// observation. Never replay input or claim an unverified outcome.
+	reason := "The visual change detector timed out."
+	if small {
+		reason = "A small edit was detected locally. The outcome is unverified."
+	}
+	return d.appendPinnedView(ctx, call, meta.Window, reason+" Do not retry input.", r)
+}
+
+// Only this specific preflight failure proves that no click was attempted.
+// Never infer that from a generic stale reference or timeout.
+func (d *Desktop) afterRejectedClick(ctx context.Context, call panelCall, r toolReply) toolReply {
+	if r.Success || len(r.Items) != 1 || ctx.Err() != nil {
+		return r
+	}
+	var meta struct {
+		Window      string                       `json:"window_id"`
+		Consumed    bool                         `json:"view_consumed"`
+		Completed   int                          `json:"completed_steps"`
+		Observation observation.Status           `json:"observation"`
+		Interaction observation.ActionWaitResult `json:"interaction"`
+	}
+	text, _ := r.Items[0]["text"].(string)
+	if json.Unmarshal([]byte(text), &meta) != nil || !meta.Consumed || meta.Completed != 0 ||
+		meta.Interaction.Stage != "click_target_changed" || meta.Interaction.Attempted ||
+		meta.Interaction.Posted || meta.Interaction.MayHaveChanged {
+		return r
+	}
 	status := d.svc.Observer.Status()
-	if status.State != "running" || status.WatchWindowID != meta.Window ||
+	if status.ID != meta.Observation.ID || status.FocusVersion != meta.Observation.FocusVersion {
+		return r
+	}
+	return d.appendPinnedView(ctx, call, meta.Window,
+		"The target area changed before input. No click was sent. Discard the old coordinates. Reassess the target and original authorization from the new view. Stop if uncertain.", r)
+}
+
+// One independent observation, with the original window and sharing scope
+// verified on both sides of the capture. This never repeats an action.
+func (d *Desktop) appendPinnedView(ctx context.Context, call panelCall, window, reason string, r toolReply) toolReply {
+	status := d.svc.Observer.Status()
+	if window == "" || (call.scope != "" && call.scope != "desktop" && call.scope != window) ||
+		status.State != "running" || status.WatchWindowID != window ||
 		status.WatchRegion == nil || *status.WatchRegion != status.CaptureBounds {
 		return r
 	}
 	_, _, previous, epoch, err := d.svc.Observer.FocusState(status.ID)
-	if err != nil || epoch != status.FocusVersion || previous == nil || previous.ID != meta.Window {
+	if err != nil || epoch != status.FocusVersion || previous == nil || previous.ID != window {
 		return r
 	}
 	check, cancel := context.WithTimeout(ctx, 450*time.Millisecond)
 	defer cancel()
-	if d.svc.LiveRefreshWindow(check, *previous) != meta.Window {
+	if d.svc.LiveRefreshWindow(check, *previous) != window {
 		return r
 	}
-	pinned, _ := json.Marshal(object{"window_id": meta.Window})
+	pinned, _ := json.Marshal(object{"window_id": window})
 	fresh := d.call(check, "desktop_observe", pinned, call.speed)
 	view := fresh.initialImage()
-	if len(view) == 2 && d.svc.LiveRefreshWindow(check, *previous) == meta.Window && check.Err() == nil {
+	if len(view) == 2 && d.svc.LiveRefreshWindow(check, *previous) == window && check.Err() == nil {
 		r.imageKey = fresh.imageKey
-		reason := "The visual change detector timed out."
-		if small {
-			reason = "A small edit was detected locally. The outcome is unverified."
-		}
-		r.Items = append(r.Items, object{"type": "inputText", "text": reason + " Do not retry input. A separate desktop_observe was just completed. Inspect this NEW image now. If the result is visible, use it immediately. " + view[0]["text"].(string)},
+		r.Items = append(r.Items, object{"type": "inputText", "text": reason + " A separate desktop_observe was just completed. Inspect this NEW image now. " + view[0]["text"].(string)},
 			object{"type": "inputImage", "imageUrl": view[1]["url"]})
 	}
 	return r

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"image"
+	"slices"
 	"time"
 )
 
@@ -235,6 +236,10 @@ func (v *Service) startObservation(ctx context.Context, a ObserveStartArgs) (*mc
 	diagnostics := a.Diagnostics == nil || *a.Diagnostics
 	opts := observation.Options{Diagnostics: diagnostics, ModelMaxWidth: modelWidth, Stability: time.Duration(stability) * time.Millisecond, IgnoreRegions: a.IgnoreRegions, Adaptive: adaptive, Regions: regions, IdleInterval: time.Duration(a.IdleIntervalMS) * time.Millisecond, Mode: a.Mode, Interval: time.Duration(a.IntervalMS) * time.Millisecond, MinDeliveryInterval: time.Duration(a.MinDeliveryMS) * time.Millisecond, TaskIdleTimeout: time.Duration(a.TaskIdleTimeoutSec) * time.Second, ChangeThreshold: threshold, MaxWidth: a.MaxWidth, Quality: a.Quality, Preview: preview, Backend: v.Desktop.Name()}
 	opts.WatchRegion, opts.ReadyRegion = a.WatchRegion, a.ReadyRegion
+	// A confirmation dialog can outlive a pre-input sample. Keep the
+	// original sequence guard for that mode and for ordinary MCP clients.
+	opts.LocalClicks = v.ForegroundCapture && v.Config.Mode == "assist" && !v.Config.ConfirmEachAction &&
+		slices.Contains(v.Config.Allow, "mouse_click") && opts.Mode == "task" && !opts.Preview
 	if a.WindowID != "" {
 		w, e := v.attentionWindow(ctx, a.WindowID)
 		if e != nil {

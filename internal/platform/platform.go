@@ -85,6 +85,12 @@ type DisplayStreamer interface {
 	OpenDisplayStream(context.Context, []Monitor) (DisplayStream, error)
 }
 
+// VideoTextLine is a local caption overlay. It is never a desktop target.
+type VideoTextLine struct {
+	Bounds Rect   `json:"bounds"`
+	Text   string `json:"text"`
+}
+
 type Window struct {
 	ProcessAllowed *bool  `json:"process_allowed,omitempty"`
 	AllowedProcess string `json:"allowed_process,omitempty"`

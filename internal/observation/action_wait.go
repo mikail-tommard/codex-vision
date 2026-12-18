@@ -38,6 +38,7 @@ type sampledState struct {
 type ActionWaitOptions struct {
 	Settle, Wait         time.Duration
 	Interactive          bool            // local fast panel only, never an MCP argument
+	FreshClick           bool            // only one immediate coordinate click
 	ReviewAt             *platform.Point // optional local edit site, never a success predicate
 	FocusDetail          bool
 	Ready                func(context.Context) (bool, error)
@@ -156,6 +157,9 @@ func (m *Manager) deliverSample(ctx context.Context, id string, s sampledState) 
 	}
 	if err == nil {
 		frame, err = focusedDelivery(s.frame, opts).renderAction(ctx, s.source, s.detail)
+	}
+	if err == nil && opts.LocalClicks {
+		frame.bindClickReference(s.source, s.frame.Bounds)
 	}
 	if err == nil {
 		err = m.check()
@@ -295,7 +299,7 @@ func (m *Manager) ActAndWait(ctx context.Context, id string, o ActionWaitOptions
 		}
 		m.mu.Unlock()
 	}()
-	if o.Interactive {
+	if o.Interactive || o.FreshClick {
 		m.requestSample(generation, epoch, false)
 	} else {
 		m.Touch()
@@ -303,6 +307,15 @@ func (m *Manager) ActAndWait(ctx context.Context, id string, o ActionWaitOptions
 	before, err := m.sample(ctx, id, epoch, serial)
 	if err != nil {
 		return result, m.Status(), nil, err
+	}
+	// A capture already in progress at the start of the request may finish
+	// after it. In that case use the next sample from the same capture loop.
+	if o.FreshClick && before.frame.CapturedAt.Before(started) {
+		m.requestSample(generation, epoch, false)
+		before, err = m.sample(ctx, id, epoch, before.serial)
+		if err != nil {
+			return result, m.Status(), nil, err
+		}
 	}
 	result.Timings.BaselineMS = time.Since(started).Milliseconds()
 	var edit editWatch

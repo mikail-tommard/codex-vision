@@ -18,6 +18,7 @@ import (
 )
 
 type Options struct {
+	LocalClicks         bool // private to the foreground panel
 	Diagnostics         bool
 	ModelMaxWidth       int
 	Stability           time.Duration
@@ -88,6 +89,7 @@ type Sample struct {
 	Cursor *platform.Point
 }
 type Frame struct {
+	ClickReference *ClickReference  `json:"-"`
 	Diagnostics    *FrameDiagnostic `json:"diagnostics,omitempty"`
 	Kind           string           `json:"kind"`
 	BaseSequence   uint64           `json:"base_sequence,omitempty"`
@@ -294,6 +296,9 @@ func (m *Manager) Start(ctx context.Context, o Options, sources ...func(context.
 	returned, err := focusedDelivery(frame, o).render(ctx)
 	if err != nil {
 		return m.Status(), nil, err
+	}
+	if o.LocalClicks {
+		returned.bindClickReference(sample.Image, sample.Bounds)
 	}
 	if err = m.check(); err != nil {
 		return m.Status(), nil, err
@@ -580,7 +585,7 @@ func (m *Manager) loop(ctx context.Context, generation uint64, o Options, source
 			m.sampleSig = sig
 			m.markerSig = markerSignature(sample, sampleOptions)
 			var sourcePixels image.Image
-			if m.interactiveWaiters > 0 && sampleOptions.Mode == "task" {
+			if (m.interactiveWaiters > 0 || (sampleOptions.LocalClicks && m.waiters > 0)) && sampleOptions.Mode == "task" {
 				sourcePixels = sample.Image
 			}
 			m.setPreviewLocked(frame, sourcePixels)

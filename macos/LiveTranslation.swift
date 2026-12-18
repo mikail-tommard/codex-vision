@@ -1,16 +1,33 @@
 import Foundation
 
-// Local agreement over successive translations. A previous guess is *not*
-// visible. Only a group of confirmed words or the final sentence is shown.
-// The native decoder is then constrained by that prefix on future revisions.
+// Only the confirmed prefix constrains subsequent translations. The panel
+// can show a revisable tail immediately, marked as a draft until final.
 struct TranslatedPhrase {
     private(set) var visible = ""
+    private(set) var preview = ""
     private(set) var finished = false
     private var hypothesis = [String]()
     private var previousSource = ""
     private var previousWords = 0
     private var previousTime = 0.0
     private var committedAt = 0
+
+    // A streaming recognizer can stop halfway through a noun phrase or
+    // even a word ("to up…" before "to update"). Translating a dangling
+    // preposition invites the decoder to invent the missing object. Keep
+    // those words in the transcript and send them with the next update.
+    private static let trailing: Set<Substring> = [
+        "a", "an", "the", "of", "for", "from", "to", "at", "by", "on", "in", "into", "with",
+        "over", "under", "through", "and", "or", "but", "because", "if", "when", "before", "after"
+    ]
+
+    static func input(_ line: PlaybackTranscript.Line, pair: VideoTranslation) -> String {
+        guard line.draft && pair == .toRussian else { return line.text }
+        var words = line.text.split(separator: " ")
+        if words.count >= 4, words.suffix(2).elementsEqual(["to", "up"]) { words.removeLast() }
+        while words.count > 2, let end = words.last, trailing.contains(end) { words.removeLast() }
+        return words.joined(separator: " ")
+    }
 
     func needs(_ line: PlaybackTranscript.Line) -> Bool {
         guard !finished else { return false }
@@ -19,7 +36,7 @@ struct TranslatedPhrase {
         let count = line.text.split(separator: " ").count
         // Never translate each token separately. Wait for actual context
         // and for enough new words to reconsider the uncommitted tail.
-        return count >= 3 && (count >= previousWords + 2 || line.heardAt - previousTime >= 1)
+        return count >= 2 && (count >= previousWords + 2 || line.heardAt - previousTime >= 0.65)
     }
 
     mutating func receive(_ text: String, for line: PlaybackTranscript.Line) {
@@ -31,10 +48,13 @@ struct TranslatedPhrase {
         previousTime = line.heardAt
         previousWords = count
         let normalized = words.joined(separator: " ")
+        preview = normalized
+        if line.draft, let end = preview.last, ".,;:!?…".contains(end) { preview.removeLast() }
         if !line.draft {
             // The decoder keeps the confirmed prefix. Don't lose source
             // words even if a model returns an empty result.
             visible = normalized.isEmpty ? line.text : normalized
+            preview = visible
             finished = true
             return
         }
@@ -77,11 +97,17 @@ final class LiveTranslation {
     private var writer: FileHandle?
     private var timer: Timer?
     private var ready = false
-    private var active: PlaybackTranscript.Line?
+    private enum Work {
+        case speech(PlaybackTranscript.Line)
+        case label(String)
+    }
+    private var active: Work?
+    private var labels = [String]()
     private var translated = [Int: TranslatedPhrase]()
     private var firstID: Int?
     private(set) var pair: VideoTranslation?
     var onChange: () -> Void = {}
+    var onLabel: (String, String) -> Void = { _, _ in }
     var onFailure: () -> Void = {}
 
     init(contents: URL = OfflineSpeech.contents) { self.contents = contents }
@@ -149,34 +175,61 @@ final class LiveTranslation {
         } else {
             guard let request = active else { fail(); return }
             let text = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            translated[request.id, default: TranslatedPhrase()].receive(text, for: request)
             active = nil
+            switch request {
+            case .speech(let source):
+                translated[source.id, default: TranslatedPhrase()].receive(text, for: source)
+            case .label(let original):
+                onLabel(original, text)
+            }
         }
         onChange()
     }
 
-    func render(_ input: PlaybackTranscript) -> PlaybackTranscript {
+    // Replace pending OCR with the current frame. The shared decoder checks
+    // for speech between labels. An obsolete scene never queues more work.
+    func setLabels(_ input: [String]) {
+        labels = []
+        guard pair == .toRussian else { return }
+        for value in input.prefix(10) {
+            let clean = value.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            guard !clean.isEmpty, clean.utf8.count <= 256, !labels.contains(clean) else { continue }
+            if case .label(let current) = active, current == clean { continue }
+            labels.append(clean)
+        }
+    }
+
+    func render(_ input: PlaybackTranscript, preview: Bool = false) -> PlaybackTranscript {
         guard let pair = pair, pair.source == input.language else { return input }
         let live = Set(input.lines.map(\.id))
         translated = translated.filter { live.contains($0.key) }
         // Start at the current phrase. Keep every subsequent final sentence
         // queued in order, even if a slow decoder falls behind by >3 lines.
         if firstID == nil { firstID = input.lines.last?.id }
-        if ready, active == nil, let writer = writer,
-           let request = input.lines.first(where: { line in
-               line.id >= (firstID ?? 0) && (translated[line.id] ?? TranslatedPhrase()).needs(line)
-           }) {
-            active = request
-            armTimeout()
-            let prefix = translated[request.id]?.visible ?? ""
-            let type = request.draft ? "D" : "F"
-            let line = type + "\t" + prefix + "\t" + request.text + "\n"
-            do { try writer.write(contentsOf: Data(line.utf8)) }
-            catch { fail(); return input }
+        if ready, active == nil, let writer = writer {
+            var line: String?
+            if let request = input.lines.first(where: { line in
+                line.id >= (firstID ?? 0) && (translated[line.id] ?? TranslatedPhrase()).needs(line)
+            }) {
+                active = .speech(request)
+                let prefix = translated[request.id]?.visible ?? ""
+                let source = TranslatedPhrase.input(request, pair: pair)
+                line = (request.draft ? "D" : "F") + "\t" + prefix + "\t" + source + "\n"
+            } else if !labels.isEmpty {
+                let label = labels.removeFirst()
+                active = .label(label)
+                line = "D\t\t" + label + "\n"
+            }
+            if let line {
+                armTimeout()
+                do { try writer.write(contentsOf: Data(line.utf8)) }
+                catch { fail(); return input }
+            }
         }
         return input.translated(to: pair.target) { line in
-            guard let value = translated[line.id], !value.visible.isEmpty else { return nil }
-            return (value.visible, !value.finished)
+            guard let value = translated[line.id] else { return nil }
+            let text = preview && !value.finished && !value.preview.isEmpty ? value.preview : value.visible
+            return text.isEmpty ? nil : (text, !value.finished)
         }
     }
 
@@ -192,6 +245,7 @@ final class LiveTranslation {
         running = nil
         ready = false
         active = nil
+        labels.removeAll()
         translated.removeAll()
         firstID = nil
         pair = nil

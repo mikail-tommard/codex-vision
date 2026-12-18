@@ -92,22 +92,62 @@ static CGImageRef copyEnlargedLabelImage(CGImageRef source) {
     return image;
 }
 
+static CGImageRef copyTextImage(const unsigned char *pixels, int width, int height, int stride) {
+    if (!pixels || width < 1 || height < 1 || stride < width * 4) return NULL;
+    // Own the data for the lifetime of the Vision request.
+    CFDataRef data = CFDataCreate(NULL, pixels, ((CFIndex)height - 1) * stride + width * 4);
+    if (!data) return NULL;
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
+    CFRelease(data);
+    if (!provider) return NULL;
+    CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+    CGImageRef image = CGImageCreate(width, height, 8, 32, stride, rgb,
+        kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast, provider, NULL, false, kCGRenderingIntentDefault);
+    CGColorSpaceRelease(rgb);
+    CGDataProviderRelease(provider);
+    return image;
+}
+
+int cv_video_text(const unsigned char *pixels, int width, int height, int stride, cv_video_line *lines, int capacity) {
+    @autoreleasepool {
+        if (@available(macOS 10.15, *)) {
+            CGImageRef image = copyTextImage(pixels, width, height, stride);
+            if (!image) return -1;
+            VNRecognizeTextRequest *request = [VNRecognizeTextRequest new];
+            request.recognitionLevel = VNRequestTextRecognitionLevelFast;
+            request.minimumTextHeight = 0.014f;
+            request.recognitionLanguages = @[@"en-US"];
+            request.usesLanguageCorrection = NO;
+            VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+            CGImageRelease(image);
+            if (![handler performRequests:@[request] error:nil]) return -1;
+            int n = 0;
+            for (VNRecognizedTextObservation *observation in request.results) {
+                if (n >= capacity) break;
+                VNRecognizedText *candidate = [observation topCandidates:1].firstObject;
+                NSString *text = candidate.string;
+                if (candidate.confidence < 0.45 || text.length < 2 ||
+                    ![text getCString:lines[n].text maxLength:sizeof(lines[n].text) encoding:NSUTF8StringEncoding]) continue;
+                CGRect box = observation.boundingBox;
+                CGRect rect = CGRectIntegral(CGRectMake(box.origin.x * width, (1 - CGRectGetMaxY(box)) * height,
+                                                        box.size.width * width, box.size.height * height));
+                rect = CGRectIntersection(rect, CGRectMake(0, 0, width, height));
+                if (CGRectIsEmpty(rect)) continue;
+                lines[n++].bounds = (cv_capture_rect){(int)rect.origin.x, (int)rect.origin.y,
+                                                       (int)rect.size.width, (int)rect.size.height};
+            }
+            return n;
+        }
+    }
+    return -1;
+}
+
 int cv_find_text(const unsigned char *pixels, int width, int height, int stride, const char *label, cv_capture_rect *out) {
     @autoreleasepool {
         if (@available(macOS 10.15, *)) {
             NSString *phrase = [NSString stringWithUTF8String:label];
-            if (!phrase.length || !pixels || width < 1 || height < 1 || stride < width * 4) return -1;
-            // Own the data for the lifetime of the Vision request.
-            CFDataRef data = CFDataCreate(NULL, pixels, ((CFIndex)height - 1) * stride + width * 4);
-            if (!data) return -1;
-            CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
-            CFRelease(data);
-            if (!provider) return -1;
-            CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
-            CGImageRef image = CGImageCreate(width, height, 8, 32, stride, rgb,
-                kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast, provider, NULL, false, kCGRenderingIntentDefault);
-            CGColorSpaceRelease(rgb);
-            CGDataProviderRelease(provider);
+            if (!phrase.length) return -1;
+            CGImageRef image = copyTextImage(pixels, width, height, stride);
             if (!image) return -1;
             CGSize original = CGSizeMake(width, height);
             int result = 0;

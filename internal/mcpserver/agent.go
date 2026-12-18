@@ -27,6 +27,7 @@ type agentView struct {
 	ImageBounds             platform.Rect
 	ImageWidth, ImageHeight int
 	ImageSequence           uint64
+	ClickReference          *observation.ClickReference
 	ObservedSequence        uint64
 	ObservedControls        platform.ControlSnapshot
 	ControlsRevision        string
@@ -263,6 +264,7 @@ func (v *Service) attachAgentView(ctx context.Context, previous *agentView, sinc
 		view.ImageWidth = f.Width
 		view.ImageHeight = f.Height
 		view.ImageSequence = f.Sequence
+		view.ClickReference = f.ClickReference
 		// Newer pixels can arrive while this image is being prepared for delivery.
 		view.ObservedSequence = f.Sequence
 	} else if unchanged, ok := meta["changed"].(bool); ok && !unchanged && !out.IsError {
@@ -498,7 +500,13 @@ func (v *Service) desktopAct(ctx context.Context, a DesktopActArgs) (*mcp.CallTo
 			usesCoordinates = true
 		}
 	}
-	if usesCoordinates && state.Sequence != view.ObservedSequence {
+	// Defer only a single immediate panel click to the native-pixel check.
+	// Never carry this exception across window changes, delays or other input.
+	batch.checkClick = v.ForegroundCapture && !refocused && usesCoordinates && len(a.Steps) == 1 &&
+		a.Steps[0].Action == "click" && a.Steps[0].DelayBeforeMS == 0 &&
+		view.ClickReference != nil && view.ImageSequence != 0 && view.ImageSequence == view.ObservedSequence &&
+		view.Region == state.CaptureBounds && region == view.Region && state.WatchWindowID == view.Window.ID
+	if usesCoordinates && !batch.checkClick && state.Sequence != view.ObservedSequence {
 		return nil, fmt.Errorf("stale view: significant visual state changed before coordinate input")
 	}
 	if v.ForegroundCapture && usesCoordinates && view.ImageBounds != view.Region && a.Coordinates != "image" {
@@ -623,13 +631,23 @@ func (v *Service) desktopAct(ctx context.Context, a DesktopActArgs) (*mcp.CallTo
 			if e != nil {
 				return e
 			}
+			if !sameAgentWindow(current, view.Window) {
+				return fmt.Errorf("stale view: window geometry or process changed before first input")
+			}
 			if current.Title != view.Window.Title {
 				return fmt.Errorf("stale view: title changed before first input")
 			}
 			// A requested focus-region change creates its own new baseline. Do
 			// not mistake that for an external change under the original scope.
-			now := v.Observer.Status()
-			if usesCoordinates && now.FocusVersion == view.FocusVersion && now.Sequence != view.ObservedSequence {
+			if batch.checkClick {
+				matches, err := v.Observer.ClickMatches(view.ObservationID, view.FocusVersion, view.ClickReference, steps[0].X, steps[0].Y)
+				if err != nil {
+					return err
+				}
+				if !matches {
+					return errClickTargetChanged
+				}
+			} else if now := v.Observer.Status(); usesCoordinates && now.FocusVersion == view.FocusVersion && now.Sequence != view.ObservedSequence {
 				return fmt.Errorf("stale view: visual state changed during preflight")
 			}
 			v.views.mu.Lock()
@@ -647,6 +665,17 @@ func (v *Service) desktopAct(ctx context.Context, a DesktopActArgs) (*mcp.CallTo
 		return nil, err
 	}
 	meta := out.StructuredContent.(map[string]any)
+	interaction, _ := meta["interaction"].(observation.ActionWaitResult)
+	if batch.checkClick && interaction.Stage == "click_target_changed" {
+		// A rejected image is not reusable, even if a later frame looks
+		// like the original. No native input was attempted.
+		v.views.mu.Lock()
+		if v.views.current == view {
+			v.views.current = nil
+			consumed = true
+		}
+		v.views.mu.Unlock()
+	}
 	meta["view_consumed"] = consumed
 	meta["preflight_refocus_attempted"] = refocused
 	if verified, ok := meta["verification"].(verificationReport); ok && verified.Configured && verified.Matched && !out.IsError {
@@ -657,7 +686,6 @@ func (v *Service) desktopAct(ctx context.Context, a DesktopActArgs) (*mcp.CallTo
 		}
 	}
 	out = replaceMetadata(out, meta)
-	interaction, _ := meta["interaction"].(observation.ActionWaitResult)
 	if !out.IsError && interaction.Posted && !interaction.TimedOut && !interaction.NeedsReview {
 		refreshed, e := v.attachAgentView(ctx, view, a.SinceControlsRevision, view.Window, region, view.MaxNodes, view.IncludeControls, false, nil, out)
 		if e == nil {

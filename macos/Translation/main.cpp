@@ -34,7 +34,9 @@ int main(int argc, char **argv) {
                 const auto split = line.find('\t', 2);
                 if (split == std::string::npos) return 4;
                 prefix = line.substr(2, split - 2);
-                options.beam_size = line[0] == 'F' ? 3 : 2;
+                // Fast, revisable previews. Preserve the wider search for
+                // complete sentences, including the committed prefix.
+                options.beam_size = line[0] == 'F' ? 3 : 1;
                 line.erase(0, split + 1);
             }
             std::vector<std::string> tokens, confirmed;

@@ -9,8 +9,21 @@ struct SubtitleAnchor {
     var pointer: NSPoint
     var player: NSRect?
     var manual: NSPoint?
+    var offset = NSPoint.zero
+
+    // Choose a side with enough room for at least a short two-line caption.
+    // Use the same side for measurement and layout so the strip never jumps
+    // between sides as its text changes.
+    private var side: (right: Bool, width: CGFloat)? {
+        guard let player, [.nearVideo, .leftVideo, .rightVideo].contains(position) else { return nil }
+        let left = player.minX - screen.minX - 28, right = screen.maxX - player.maxX - 28
+        let useRight = position == .rightVideo || (position == .nearVideo && right >= left)
+        let space = useRight ? right : left
+        return space >= 250 ? (useRight, min(space, 530)) : nil
+    }
 
     var width: CGFloat {
+        if let side { return floor(side.width) }
         let available = (position.followsPlayer ? player?.width : nil) ?? screen.width
         let ratio: CGFloat = position.followsPlayer ? 0.88 : 0.60
         return floor(min(840, max(220, available * ratio), screen.width - 32))
@@ -29,20 +42,34 @@ struct SubtitleAnchor {
         case .topLeft, .topRight, .top: y = bounds.maxY - h
         case .bottomLeft, .bottomRight, .bottom: y = bounds.minY
         case .cursor: x = pointer.x - w / 2; y = pointer.y - h / 2
-        case .video, .overVideo:
+        case .video, .overVideo, .nearVideo, .leftVideo, .rightVideo, .aboveVideo:
             let video = player ?? screen
             x = video.midX - w / 2
             // Place below the content if there is space. In full screen,
             // sit inside the bottom edge above the playback controls.
             let outside = video.minY - 8 - h
             let inset = min(72, max(28, video.height * 0.08))
-            y = position == .video && outside >= bounds.minY ? outside : video.minY + min(inset, max(0, video.height - h))
+            y = video.minY + min(inset, max(0, video.height - h))
+            if let side {
+                x = side.right ? video.maxX + 12 : video.minX - 12 - w
+                y = video.midY - h / 2
+            } else if position == .aboveVideo {
+                y = video.maxY + 8 + h <= bounds.maxY ? video.maxY + 8 : video.maxY - h - 16
+            } else if [.video, .nearVideo].contains(position), outside >= bounds.minY {
+                y = outside
+            } else if position == .leftVideo {
+                x = video.minX + 12
+            } else if position == .rightVideo {
+                x = video.maxX - w - 12
+            }
         default: break
         }
         if let point = manual { x = point.x - w / 2; y = point.y }
+        x += offset.x
+        y += offset.y
         x = max(bounds.minX, min(bounds.maxX - w, x))
         y = max(bounds.minY, min(bounds.maxY - h, y))
-        if manual == nil && position != .cursor &&
+        if manual == nil && position != .cursor && offset == .zero &&
             NSRect(x: x, y: y, width: w, height: h).intersects(panel.insetBy(dx: -8, dy: -8)) {
             y = max(bounds.minY, panel.minY - 10 - h)
         }
@@ -135,25 +162,32 @@ final class VideoLocator {
 
     // Only called on a dedicated serial queue. Don't follow another app
     // just because the user looks away from the player for a moment.
-    func locate(cursor: CGPoint, primaryTop: CGFloat) -> NSRect? {
+    func locate(cursor: CGPoint, primaryTop: CGFloat, requirePlayer: Bool = false) -> NSRect? {
         if !started {
             window = element(app, "AXFocusedWindow") ?? element(app, "AXMainWindow") ??
                 (attribute(app, "AXWindows") as? [AXUIElement])?.first
             started = window != nil
         }
         guard let window = window, let frame = bounds(window) else { return nil }
+        if requirePlayer, let focused = element(app, "AXFocusedWindow"), !CFEqual(window, focused) { return nil }
         if let node = player, bounds(node) == nil { player = nil }
         let now = ProcessInfo.processInfo.systemUptime
         if player == nil && now - lastSearch > 4 {
             player = lookup(in: window, cursor: cursor)
             lastSearch = now
         }
-        var box = frame
+        var visiblePlayer: NSRect?
         if let node = player, let rect = bounds(node) {
+            if requirePlayer {
+                if let containing = element(node, "AXWindow"), !CFEqual(window, containing) { return nil }
+                if attribute(window, "AXMinimized") as? Bool == true || attribute(node, "AXHidden") as? Bool == true { return nil }
+            }
             let visible = frame.intersection(rect)
-            if visible.width >= 160 && visible.height >= 90 { box = visible }
+            if visible.width >= 160 && visible.height >= 90 { visiblePlayer = visible }
             else { player = nil }
         }
+        if requirePlayer && visiblePlayer == nil { return nil }
+        let box = visiblePlayer ?? frame
         return NSRect(x: box.minX, y: primaryTop - box.maxY, width: box.width, height: box.height)
     }
 }
@@ -165,6 +199,7 @@ final class TextPlacement {
     private var locator: VideoLocator?
     private var timer: Timer?
     private var locating = false
+    private(set) var fixedVideo: NSRect?
     private(set) var anchor: SubtitleAnchor
     var onChange: () -> Void = {}
 
@@ -180,8 +215,72 @@ final class TextPlacement {
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main
         anchor = SubtitleAnchor(position: position, screen: screen?.visibleFrame ?? anchor.screen, pointer: mouse)
-        if position.followsPlayer { locator = VideoLocator() }
+        if position.followsPlayer {
+            if let fixedVideo { pinVideo(fixedVideo); return }
+            else { locator = VideoLocator() }
+        }
         onChange()
+    }
+
+    func pinVideo(_ rect: NSRect?) {
+        if rect == nil && fixedVideo == nil { return }
+        fixedVideo = rect
+        guard position.followsPlayer else { return }
+        pause()
+        anchor.player = rect
+        if let rect, let screen = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: rect.midX, y: rect.midY)) }) {
+            anchor.screen = screen.visibleFrame
+        }
+        onChange()
+    }
+
+    @discardableResult
+    func choose(_ request: CaptionRequest, current: NSRect?) -> Bool {
+        guard let target = request.target else {
+            if let position = request.position { choose(position) }
+            return true
+        }
+        let mouse = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main else { return false }
+        let point: NSPoint
+        switch target {
+        case .offset(let x, let y):
+            if position != .panel {
+                if let current {
+                    // Measure from the visible strip even if the previous
+                    // movement hit a screen edge. Don't build up hidden drift.
+                    anchor.offset = .zero
+                    let base = anchor.frame(for: current.size, avoiding: .zero)
+                    let room = anchor.screen.insetBy(dx: 16, dy: 16)
+                    let left = min(room.maxX - current.width, max(room.minX, current.minX + CGFloat(x)))
+                    let bottom = min(room.maxY - current.height, max(room.minY, current.minY - CGFloat(y)))
+                    anchor.offset = NSPoint(x: left - base.minX, y: bottom - base.minY)
+                } else {
+                    anchor.offset.x += CGFloat(x)
+                    anchor.offset.y -= CGFloat(y)
+                }
+                onChange()
+                return true
+            }
+            let origin = current.map { NSPoint(x: $0.midX, y: $0.midY) } ?? mouse
+            point = NSPoint(x: origin.x + CGFloat(x), y: origin.y - CGFloat(y))
+        case .percent(let x, let y):
+            let b = screen.visibleFrame
+            point = NSPoint(x: min(b.maxX-1, b.minX + b.width * CGFloat(x) / 100),
+                            y: min(b.maxY-1, b.maxY - b.height * CGFloat(y) / 100))
+        case .screen(let x, let y):
+            guard x >= 0, y >= 0, CGFloat(x) < screen.frame.width, CGFloat(y) < screen.frame.height else { return false }
+            point = NSPoint(x: screen.frame.minX + CGFloat(x), y: screen.frame.maxY - CGFloat(y))
+        case .desktop(let x, let y):
+            guard let top = NSScreen.screens.first?.frame.maxY else { return false }
+            point = NSPoint(x: CGFloat(x), y: top - CGFloat(y))
+        }
+        guard let display = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: point.x, y: point.y - 0.01)) }) ??
+                NSScreen.screens.first(where: { $0.frame.contains(point) }) else { return false }
+        pause()
+        anchor = SubtitleAnchor(position: .cursor, screen: display.visibleFrame, pointer: point)
+        onChange()
+        return true
     }
 
     func move(to frame: NSRect) {
@@ -191,10 +290,11 @@ final class TextPlacement {
             anchor.screen = display.visibleFrame
         }
         anchor.manual = NSPoint(x: frame.midX, y: frame.minY)
+        anchor.offset = .zero
     }
 
     func watch() {
-        guard position.followsPlayer, anchor.manual == nil, timer == nil else { return }
+        guard position.followsPlayer, fixedVideo == nil, anchor.manual == nil, timer == nil else { return }
         if locator == nil { locator = VideoLocator() }
         guard locator != nil else { return }
         tick()

@@ -472,6 +472,9 @@ func TestStreamBudgetAndLifetime(t *testing.T) {
 	if _, err := stream.LocateText(ctx, "docs"); err == nil || f.source.copies.Load() != 0 {
 		t.Fatal("budget bypassed by local search")
 	}
+	if _, _, err := stream.VideoText(ctx, playerCrop, 0); err == nil || f.source.copies.Load() != 0 {
+		t.Fatal("budget bypassed by video text")
+	}
 	d.svc.Close()
 	if !f.source.closed.Load() {
 		t.Fatal("stream survived service close")
