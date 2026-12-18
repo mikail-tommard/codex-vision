@@ -107,6 +107,7 @@ type Action struct {
 	ControlExpected       *UIControl    `json:"-"`
 	ContextExpected       *UIContext    `json:"-"`
 	ControlUniqueSelector bool          `json:"-"`
+	ControlFoldLabel      bool          `json:"-"`
 	ControlLabelOnly      bool          `json:"-"`
 	ControlMaxNodes       int           `json:"-"`
 	Metrics               *InputMetrics `json:"-"`

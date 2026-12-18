@@ -4,11 +4,12 @@ import AppKit
 // black text also selects a readable background when necessary.
 struct ReplyTheme: Equatable {
     enum Paper: String, CaseIterable {
-        case light, cream, blue, dark, black
+        case light, cream, green, blue, dark, black
         var title: String {
             switch self {
             case .light: return "Светлый"
             case .cream: return "Кремовый"
+            case .green: return "Зелёный"
             case .blue: return "Синий"
             case .dark: return "Графитовый"
             case .black: return "Чёрный"
@@ -19,6 +20,7 @@ struct ReplyTheme: Equatable {
             switch self {
             case .light: return NSColor(srgbRed: 0.985, green: 0.991, blue: 1, alpha: 0.91)
             case .cream: return NSColor(srgbRed: 1, green: 0.97, blue: 0.88, alpha: 0.98)
+            case .green: return NSColor(srgbRed: 0.77, green: 0.98, blue: 0.82, alpha: 0.99)
             case .blue: return NSColor(srgbRed: 0.05, green: 0.16, blue: 0.34, alpha: 0.98)
             case .dark: return NSColor(srgbRed: 0.085, green: 0.105, blue: 0.15, alpha: 0.98)
             case .black: return .black
@@ -41,8 +43,13 @@ struct ReplyTheme: Equatable {
         }
     }
 
+    enum Size: String, CaseIterable {
+        case small = "Мелкий", normal = "Обычный", large = "Крупный"
+        var offset: CGFloat { self == .small ? -1.5 : (self == .large ? 3.5 : 0) }
+    }
+
     enum Change: Equatable {
-        case paper(Paper), ink(Ink), reset
+        case paper(Paper), ink(Ink), size(Size), reset
         static func parse(_ raw: String) -> Change? {
             guard raw.utf8.count <= 160 else { return nil }
             let phrase = raw.lowercased().replacingOccurrences(of: "ё", with: "е")
@@ -50,10 +57,17 @@ struct ReplyTheme: Equatable {
             if ["сбрось цвета ответов","верни стандартные цвета ответов","reset reply colors"].contains(phrase) {
                 return .reset
             }
+            switch phrase {
+            case "увеличь текст ответа", "сделай текст ответа крупнее", "сделай шрифт ответа больше": return .size(.large)
+            case "уменьши текст ответа", "сделай текст ответа мельче", "сделай шрифт ответа меньше": return .size(.small)
+            case "верни обычный размер текста ответа", "обычный размер текста ответа": return .size(.normal)
+            default: break
+            }
             for prefix in ["сделай фон ответа ", "сделай фон ответов ", "фон ответа ", "set reply background to ", "make the reply background "] where phrase.hasPrefix(prefix) {
                 switch phrase.dropFirst(prefix.count) {
                 case "светлым", "светлый", "белым", "белый", "white", "light": return .paper(.light)
                 case "кремовым", "кремовый", "cream": return .paper(.cream)
+                case "зеленым", "зеленый", "green": return .paper(.green)
                 case "синим", "синий", "blue": return .paper(.blue)
                 case "темным", "темный", "графитовым", "dark": return .paper(.dark)
                 case "черным", "черный", "black": return .paper(.black)
@@ -77,14 +91,17 @@ struct ReplyTheme: Equatable {
 
     private(set) var paper = Paper.light
     private(set) var ink = Ink.auto
+    private(set) var size = Size.normal
     init(settings: UserDefaults? = nil) {
         if let value = settings?.string(forKey: "replyPaper"), let paper = Paper(rawValue: value) { self.paper = paper }
         if let value = settings?.string(forKey: "replyInk"), let ink = Ink(rawValue: value) { apply(.ink(ink)) }
+        if let value = settings?.string(forKey: "replySize"), let size = Size(rawValue: value) { self.size = size }
     }
 
     mutating func apply(_ change: Change) {
         switch change {
-        case .reset: self = ReplyTheme()
+        case .reset: paper = .light; ink = .auto
+        case .size(let value): size = value
         case .paper(let value):
             paper = value
             if (value.dark && ink == .black) || (!value.dark && (ink == .white || ink == .yellow)) { ink = .auto }

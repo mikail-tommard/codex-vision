@@ -174,3 +174,81 @@ func testMicrophoneRestarts() throws {
     }
 }
 try testMicrophoneRestarts()
+
+// Two synthetic sources. The speaker and microphone have different clocks,
+// a 73 ms acoustic delay and a small reflection. No input device is opened.
+func testSpeakerEcho() throws {
+    func speech(_ name: String, rate: Int) throws -> [Float] {
+        let file = try AVAudioFile(forReading: samples.appendingPathComponent(name + ".aiff"))
+        let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))!
+        try file.read(into: buffer)
+        let input = buffer.floatChannelData![0]
+        let step = file.processingFormat.sampleRate / Double(rate)
+        return (0..<Int(Double(buffer.frameLength - 1) / step)).map { i in
+            let t = Double(i) * step
+            let index = Int(t)
+            return input[index] + Float(t - Double(index)) * (input[index + 1] - input[index])
+        }
+    }
+    func intPCM(_ x: Float) -> Int16 { Int16(clamping: Int(x * 32767)) }
+    let decoder = MicrophoneDecoder()
+    decoder.select(72)
+    for (name, human, rate) in [("stop", "", 48000), ("mic-on", "", 44100),
+                               ("mic-on", "scroll", 48000), ("scroll", "stop", 44100)] {
+        let reference = PlaybackEcho()
+        decoder.playbackEcho = reference
+        let system = try speech(name, rate: 16000).map(intPCM)
+        let speaker = try speech(name, rate: rate)
+        let local = human.isEmpty ? [Float]() : try speech(human, rate: rate)
+        reference.listen(true)
+        let stream = try decoder.stream(72, language: "ru-RU", rate: Double(rate), rapid: true, contents: contents)!
+        var partial = [String](), final = [String]()
+        var sent = 0
+        let end = max(speaker.count, local.count) + rate
+        for offset in stride(from: 0, to: end, by: 1024) {
+            let t = Double(offset) / Double(rate)
+            let next = min(system.count, Int((t + 0.073 + 1024 / Double(rate)) * 4000) * 4)
+            reference.append(Array(system[sent..<next]), now: t)
+            sent = next
+            var mic = [Int16]()
+            var energy: Float = 0
+            for i in offset..<(offset + 1024) {
+                var sample: Float = i < local.count ? local[i] : 0
+                if i < speaker.count { sample += speaker[i] * (human.isEmpty ? 0.4 : 0.12) }
+                if i >= 89 && i - 89 < speaker.count { sample += speaker[i - 89] * 0.02 }
+                energy += sample * sample
+                mic.append(intPCM(sample))
+            }
+            let level = min(1, CGFloat(sqrt(energy / 1024)) * 11)
+            if let update = try decoder.process(72, stream: stream, pcm: mic, level: level,
+                                                dictating: false, now: t), !update.text.isEmpty {
+                if update.complete { final.append(update.text) }
+                else { partial.append(update.text) }
+            }
+        }
+        if human.isEmpty {
+            guard partial.isEmpty, final.isEmpty else { fatalError("speaker interrupted a task: \(partial), \(final)") }
+        } else {
+            let expected = human == "scroll" ? "прокрути вниз" : "стоп"
+            guard final == [expected] else { fatalError("human command over playback: \(final)") }
+        }
+        print("Speaker \(name), user \(human), \(rate) Hz, recognized \(final)")
+    }
+    let echo = PlaybackEcho()
+    let pcm = try speech("scroll", rate: 16000).map(intPCM)
+    let probe = Array(pcm[3200..<4352])
+    echo.append(probe, now: 0)
+    precondition(!echo.matches(probe, rate: 16000, now: 0))
+    echo.listen(true)
+    echo.append(probe, now: 1)
+    precondition(echo.matches(probe, rate: 16000, now: 1.1))
+    precondition(!echo.matches(probe, rate: 16000, now: 2))
+    echo.listen(false)
+    echo.listen(true)
+    precondition(!echo.matches(probe, rate: 16000, now: 1.1))
+    echo.close()
+    echo.listen(true)
+    echo.append(probe, now: 3)
+    precondition(!echo.matches(probe, rate: 16000, now: 3))
+}
+try testSpeakerEcho()

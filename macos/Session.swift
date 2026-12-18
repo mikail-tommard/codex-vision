@@ -6,6 +6,13 @@ struct Hint: Decodable {
     var width, height: CGFloat?
     var label, color: String?
     var points: [[CGFloat]]?
+    var detail, size, side: String?
+    // Only the person at the panel may pin a hint across requests.
+    var pinned = false
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, x, y, width, height, label, color, points, detail, size, side
+    }
 
     var vertices: [NSPoint] {
         [NSPoint(x: x, y: y)] + (points ?? []).compactMap {
@@ -80,8 +87,50 @@ struct CommandIntent {
     }
 
     func finalized(_ text: String, listening: Bool) -> CommandIntent {
-        if words == text && self.listening == listening { return self }
+        if matches(text, listening: listening) { return self }
         return CommandIntent(text, listening: listening)
+    }
+
+    func matches(_ text: String, listening: Bool) -> Bool {
+        words == text && self.listening == listening
+    }
+
+    var preparesWindowList: Bool {
+        media == nil && captions == nil && (screen == .inventory || screen == .editorStatus || screen == .editorView)
+    }
+}
+
+// A partial reply is presentation only. Only a completed item can survive
+// the end of a turn, and its text replaces (never appends to) the preview.
+struct ReplyStream {
+    private(set) var id = ""
+    private(set) var text = ""
+    private(set) var complete = false
+
+    var visible: String {
+        let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return body == "✓" ? "" : body
+    }
+
+    mutating func receive(_ event: Event) -> Bool {
+        let item = event.id ?? ""
+        switch event.type {
+        case "answer_delta":
+            guard !item.isEmpty, let part = event.text, !part.isEmpty else { return false }
+            if item != id { self = ReplyStream() }
+            guard !complete, text.utf8.count + part.utf8.count <= 64 * 1024 else { return false }
+            id = item
+            text += part
+        case "answer":
+            id = item
+            text = (event.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            complete = true
+        case "answer_clear":
+            guard !complete, id == item else { return false }
+            self = ReplyStream()
+        default: return false
+        }
+        return true
     }
 }
 
@@ -220,8 +269,16 @@ final class Session {
         if ready { send(Data("{\"type\":\"usage\"}\n".utf8)) }
     }
 
-    func listWindows() {
-        let line = Data("{\"type\":\"windows\"}\n".utf8)
+    func listWindows(preview: UInt64 = 0, phrase: String = "", scope: String = "") {
+        var fields: [String: Any] = ["type": "windows"]
+        if preview != 0 {
+            fields["quick"] = true
+            fields["preview_id"] = preview
+            fields["text"] = phrase
+            fields["scope"] = scope
+        }
+        guard var line = try? JSONSerialization.data(withJSONObject: fields) else { return }
+        line.append(10)
         if ready { send(line) } else { pending.append(line) }
     }
 
@@ -230,15 +287,30 @@ final class Session {
         if ready { send(line) } else { pending.append(line) }
     }
 
+    // Both initial requests and corrections cross this boundary. Only a
+    // read-only LIVE session may receive words from another application.
+    static func playbackFields(guide: Bool, live: Bool, audio: PlaybackTranscript?, panel: CaptionState?) -> [String: Any] {
+        var fields = [String: Any]()
+        if guide, live, let audio { fields["audio"] = audio.payload }
+        if let panel {
+            var state = panel.payload
+            if !guide, live, panel.listening { state["local_playback"] = true }
+            fields["panel"] = state
+        }
+        return fields
+    }
+
     func submit(_ text: String, speed: String, feed: Bool, quick: Bool, model: String, priority: Bool,
                 scope: String = "", live: Bool = false, audio: PlaybackTranscript? = nil,
-                panel: CaptionState? = nil, preferences: String = "", resume: Bool = false) {
+                panel: CaptionState? = nil, preferences: String = "", resume: Bool = false, preview: UInt64 = 0) {
         var command: [String: Any] = ["type": "submit", "text": text, "speed": speed, "feed": feed, "quick": quick,
                                      "model": model, "priority": priority, "scope": scope, "live": live]
         if resume { command["resume"] = true }
+        if preview != 0 { command["preview_id"] = preview }
         if !preferences.isEmpty { command["preferences"] = preferences }
-        if let audio = audio { command["audio"] = audio.payload }
-        if let panel = panel { command["panel"] = panel.payload }
+        for (key, value) in Self.playbackFields(guide: guide, live: live, audio: audio, panel: panel) {
+            command[key] = value
+        }
         guard var data = try? JSONSerialization.data(withJSONObject: command), data.count < 65534 else {
             receive(Event(type: "error", text: "Слишком длинная команда. Сократите текст."))
             return
@@ -267,9 +339,10 @@ final class Session {
         send(line)
     }
 
-    func preview(_ phrase: String, id: UInt64) {
+    func preview(_ phrase: String, id: UInt64, scope: String = "", windows: Bool = false) {
         guard ready, phrase.utf8.count <= 400 else { return }
-        let command: [String: Any] = ["type": "preview", "text": phrase, "preview_id": id]
+        let command: [String: Any] = ["type": "preview", "text": phrase, "preview_id": id,
+                                      "quick": true, "scope": scope, "prepare_windows": windows]
         guard var data = try? JSONSerialization.data(withJSONObject: command) else { return }
         data.append(10)
         send(data)

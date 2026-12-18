@@ -231,11 +231,25 @@ func bind[T any](s *mcp.Server, svc *Service, name, desc string, read bool, fn f
 			log = log.With("local_ms", time.Since(started).Milliseconds())
 			meta, _ := out.StructuredContent.(map[string]any)
 			if r, ok := meta["interaction"].(observation.ActionWaitResult); ok {
-				log = log.With("timed_out", r.TimedOut, "posted", r.Posted, "baseline_ms", r.Timings.BaselineMS,
+				log = log.With("stage", r.Stage, "timed_out", r.TimedOut, "posted", r.Posted, "baseline_ms", r.Timings.BaselineMS,
 					"input_ms", r.Timings.InputMS, "wait_ms", r.Timings.WaitMS, "delivery_ms", r.Timings.DeliveryMS)
+				if args, ok := any(a).(DesktopActArgs); ok {
+					mode := "change"
+					switch {
+					case args.Expect != nil:
+						mode = "expect"
+					case args.ReadyWhen != nil:
+						mode = "ready"
+					case args.WaitFor == "response":
+						mode = "response"
+					}
+					log = log.With("wait_mode", mode, "wait_budget_ms", args.WaitMS, "settle_ms", args.SettleMS, "steps", len(args.Steps))
+				}
 			}
 			if msg, ok := meta["error"].(string); ok {
 				log = log.With("reason", diagnosticReason(msg))
+			} else if meta["code"] == "focus_recovery_required" {
+				log = log.With("reason", "focus_recovery_required")
 			}
 		}
 		log.Info("audit", "tool", name, "code", code)

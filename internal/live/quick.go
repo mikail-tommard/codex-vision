@@ -155,9 +155,15 @@ func (d *Desktop) quick(ctx context.Context, q shortcut, speed string) toolReply
 }
 
 func (d *Desktop) quickOn(ctx context.Context, q shortcut, speed string, stream *mcpserver.LiveStream) toolReply {
+	return d.quickPrepared(ctx, q, speed, stream, nil)
+}
+
+func (d *Desktop) quickPrepared(ctx context.Context, q shortcut, speed string, stream *mcpserver.LiveStream, candidate *mcpserver.LiveButton) toolReply {
 	var r platform.Rect
 	var err error
-	if q.repeat != 0 {
+	if candidate != nil && (q.kind == "click" || q.kind == "point") {
+		r, err = d.svc.UseLiveButton(ctx, q.kind, q.label, speed, candidate)
+	} else if q.repeat != 0 {
 		err = d.svc.LiveNavigation(ctx, q.kind, speed, q.repeat)
 	} else if q.kind == "text" && stream != nil {
 		r, err = stream.LocateText(ctx, q.label)
@@ -168,6 +174,10 @@ func (d *Desktop) quickOn(ctx context.Context, q shortcut, speed string, stream 
 		}
 		r, err = d.svc.LiveShortcut(ctx, kind, q.label, speed)
 	}
+	return shortcutResult(q, r, err)
+}
+
+func shortcutResult(q shortcut, r platform.Rect, err error) toolReply {
 	if err != nil {
 		if q.repeat != 0 {
 			return message(false, "Серия остановлена. Часть действий могла выполниться. Проверьте окно перед продолжением.")

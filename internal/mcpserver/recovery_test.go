@@ -133,6 +133,38 @@ func TestObservationSequenceResyncWithoutImage(t *testing.T) {
 	}
 }
 
+func TestPanelConfirmedForegroundBreaksFailureStreak(t *testing.T) {
+	d := &focusDesktop{}
+	c, svc := connectDesktop(t, uiConfig(), d)
+	svc.ForegroundCapture = true
+	args := map[string]any{"interval_ms": 250, "min_delivery_ms": 250, "include_controls": false}
+	for range 3 {
+		d.broken.Store(true)
+		call(t, c, "desktop_observe", args, false)
+		if got := svc.recovery.status(); got.Required || got.Failures != 1 {
+			t.Fatal("counted an old failure after a confirmed view", got)
+		}
+		d.broken.Store(false)
+		call(t, c, "desktop_observe", args, true)
+		if svc.recovery.status().Failures != 0 || len(d.Actions) != 0 {
+			t.Fatal("did not confirm the foreground without input")
+		}
+	}
+}
+
+func TestPanelRechecksTransientGapWhileRestoringFocus(t *testing.T) {
+	d := &focusGapDesktop{firstErr: "no visible foreground window"}
+	_, svc := connectDesktop(t, uiConfig(), d)
+	svc.ForegroundCapture = true
+	for range 2 {
+		svc.recovery.failure("mock-window", "no visible foreground window")
+	}
+	svc.RecheckPanelFocus(t.Context())
+	if svc.recovery.status().Required || d.reads.Load() != 2 || len(d.Actions) != 0 {
+		t.Fatal("recovery failed to recheck the requested focus safely")
+	}
+}
+
 func TestNativeFocusFallbackErrorsEnterRecoveryGuard(t *testing.T) {
 	for _, message := range []string{"cannot confirm foreground process (native error -1)", "foreground changed during focus confirmation (native error 0)", "no accessible focused window (native error -25212; AX missing-value fallback used)"} {
 		var g recoveryGuard

@@ -103,6 +103,15 @@ func TestGuideAndAnnotations(t *testing.T) {
 
 func TestProjection(t *testing.T) {
 	v := mcpserver.LiveView{Width: 800, Height: 500, Bounds: platform.Rect{X: -1600, Y: -220, Width: 1600, Height: 1000}}
+	note, err := project(mark{Kind: "note", X: 40, Y: 100, Label: " Цвет ", Detail: " Смените\n   заливку", Color: "green", Side: "above", Size: "large"}, v)
+	if err != nil || note.X != -1520 || note.Y != -20 || note.Label != "Цвет" || note.Detail != "Смените заливку" || note.Side != "above" {
+		t.Fatal(note, err)
+	}
+	for _, invalid := range []mark{{Kind: "note", Detail: strings.Repeat("я", 221)}, {Kind: "note", Color: "red"}, {Kind: "note", Side: "elsewhere"}, {Kind: "note", Size: "huge"}} {
+		if _, err := project(invalid, v); err == nil {
+			t.Fatal("invalid note", invalid)
+		}
+	}
 	arrow, err := project(mark{Kind: "arrow", X: 1, Y: 2, Points: [][]int{{0, 0}, {799, 499}}}, v)
 	if err != nil || arrow.Points[0][0] != -1600 || arrow.Points[1][0] != -2 || arrow.Points[1][1] != 778 {
 		t.Fatal(arrow, err)

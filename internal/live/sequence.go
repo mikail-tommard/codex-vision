@@ -24,10 +24,12 @@ type sequenceStep struct {
 	Key    string                     `json:"key,omitempty"`
 	Keys   []string                   `json:"keys,omitempty"`
 	Text   string                     `json:"text,omitempty"`
+	Count  *int                       `json:"count,omitempty"`
 	Target *mcpserver.ControlSelector `json:"target,omitempty"`
 }
 type sequenceBatch struct {
 	Repeat *int           `json:"repeat,omitempty"`
+	Texts  []string       `json:"texts,omitempty"`
 	Steps  []sequenceStep `json:"steps"`
 }
 type sequenceRequest struct {
@@ -43,13 +45,15 @@ func sequenceTool() object {
 	step := object{"type": "object", "additionalProperties": false, "required": []string{"action"}, "properties": object{
 		"action": object{"type": "string", "enum": []string{"press", "hotkey", "type", "click"}},
 		"key":    str, "keys": object{"type": "array", "items": str, "maxItems": 5}, "text": str, "target": target,
+		"count": object{"type": "integer", "minimum": 1, "maximum": 12, "description": "For arrow or SHIFT+arrow nudges only. Each press counts toward the step budget."},
 	}}
 	batch := object{"type": "object", "additionalProperties": false, "required": []string{"steps"}, "properties": object{
 		"steps":  object{"type": "array", "items": step, "minItems": 1, "maxItems": 12},
 		"repeat": object{"type": "integer", "minimum": 1, "maximum": 12},
+		"texts":  object{"type": "array", "minItems": 1, "maxItems": 12, "items": str, "description": "Instead of repeat, run steps once per string. Exactly one type step must omit text. One visual check per string."},
 	}}
 	return object{"type": "function", "name": "vision_sequence",
-		"description": "Run predictable edits in one confirmed foreground window. Supply view_id and batches. Repeat e.g. CMD+D on a selected design. Each batch needs a fresh stable visual change before the next. Up to 12 batches and 48 actions across all calls in the chain. Use typing, editing keys, or exact observed target label clicks. Never submit, delete, switch apps or guess positions. For long work, plan_next=true returns a pending token. While running, append independent batches using after=latest_token and optionally plan_next=true again. Each token is single use. Collect with after=latest_token and no plan_next before reporting success.",
+		"description": "Run predictable edits in one confirmed foreground window. Supply view_id and batches. Use repeat for identical edits (CMD+D on a selected design), texts for different labels in known edit slots. Each batch needs a fresh stable visual change before the next. Up to 12 batches and 48 expanded actions across the chain. Only editing keys, typing and exact observed target label clicks. Never submit, delete, switch apps or guess positions. plan_next=true returns a single-use token. Append independent batches using after=latest_token. Collect with after alone before reporting success.",
 		"inputSchema": object{"type": "object", "additionalProperties": false, "properties": object{
 			"view_id": str, "after": str, "batches": object{"type": "array", "items": batch, "maxItems": 12}, "plan_next": object{"type": "boolean"},
 		}}}
@@ -104,6 +108,64 @@ type sequenceProgress struct {
 	checked int
 }
 
+// Expand only literal edits. Validate the entire plan, including the last
+// label, before posting the first event. A nudge is still a normal key event.
+func (b sequenceBatch) expand() ([][]sequenceStep, error) {
+	n := 1
+	if b.Repeat != nil {
+		n = *b.Repeat
+	}
+	if b.Texts != nil {
+		if b.Repeat != nil {
+			return nil, fmt.Errorf("Choose texts or repeat, not both")
+		}
+		n = len(b.Texts)
+	}
+	if n < 1 || n > 12 || len(b.Steps) < 1 || len(b.Steps) > 12 {
+		return nil, fmt.Errorf("Invalid batch size")
+	}
+	var steps []sequenceStep
+	slot := -1
+	for _, step := range b.Steps {
+		copies := 1
+		if step.Count != nil {
+			copies, step.Count = *step.Count, nil
+			direction := step.Key
+			if step.Action == "hotkey" && len(step.Keys) == 2 && strings.EqualFold(step.Keys[0], "SHIFT") {
+				direction = step.Keys[1]
+			} else if step.Action != "press" {
+				return nil, fmt.Errorf("Only arrows or SHIFT+arrows may have count")
+			}
+			if !slices.Contains([]string{"LEFT", "RIGHT", "UP", "DOWN"}, strings.ToUpper(direction)) {
+				return nil, fmt.Errorf("Invalid nudge direction")
+			}
+		}
+		if copies < 1 || copies > 12-len(steps) {
+			return nil, fmt.Errorf("Expanded batch must contain 1..12 steps")
+		}
+		if step.Action == "type" && b.Texts != nil {
+			if slot != -1 || step.Text != "" {
+				return nil, fmt.Errorf("Use one type step without text for texts")
+			}
+			slot = len(steps)
+		}
+		for range copies {
+			steps = append(steps, step)
+		}
+	}
+	if b.Texts != nil && slot < 0 {
+		return nil, fmt.Errorf("Missing type step for texts")
+	}
+	out := make([][]sequenceStep, n)
+	for i := range n {
+		out[i] = slices.Clone(steps)
+		if slot >= 0 {
+			out[i][slot].Text = b.Texts[i]
+		}
+	}
+	return out, nil
+}
+
 func (t *turn) runningSequence() bool {
 	return t.plan != nil || (t.job != nil && t.job.sequence)
 }
@@ -129,26 +191,29 @@ func (d *Desktop) compileSequence(raw json.RawMessage, previous *pendingSequence
 		prior, plan.actions, plan.textSize = previous.batches, previous.actions, previous.textSize
 	}
 	for _, batch := range req.Batches {
-		n := 1
-		if batch.Repeat != nil {
-			n = *batch.Repeat
+		expanded, err := batch.expand()
+		if err != nil {
+			return plan, false, err
 		}
-		if n < 1 || n > 12 || len(batch.Steps) < 1 || len(batch.Steps) > 12 || prior+len(plan.batches)+n > 12 || plan.actions+n*len(batch.Steps) > 48 {
+		if prior+len(plan.batches)+len(expanded) > 12 {
 			return plan, false, fmt.Errorf("Sequence exceeds its local batch or action budget")
 		}
-		for _, s := range batch.Steps {
-			tool := s.permission()
-			if tool == "" || !slices.Contains(d.svc.Config.Allow, tool) || !platform.Supports(d.svc.Desktop, tool) {
-				return plan, false, fmt.Errorf("Unsupported editing step or missing permission. No sequence input posted")
+		for _, steps := range expanded {
+			plan.actions += len(steps)
+			if plan.actions > 48 {
+				return plan, false, fmt.Errorf("Sequence action budget exceeded")
 			}
-			plan.textSize += n * len(s.Text)
-			if plan.textSize > 16384 {
-				return plan, false, fmt.Errorf("Sequence text budget exceeded")
+			for _, s := range steps {
+				tool := s.permission()
+				if tool == "" || !slices.Contains(d.svc.Config.Allow, tool) || !platform.Supports(d.svc.Desktop, tool) {
+					return plan, false, fmt.Errorf("Unsupported editing step or missing permission. No sequence input posted")
+				}
+				plan.textSize += len(s.Text)
+				if plan.textSize > 16384 {
+					return plan, false, fmt.Errorf("Sequence text budget exceeded")
+				}
 			}
-		}
-		plan.actions += n * len(batch.Steps)
-		for range n {
-			plan.batches = append(plan.batches, batch.Steps)
+			plan.batches = append(plan.batches, steps)
 		}
 	}
 	return plan, req.PlanNext, nil
@@ -221,7 +286,7 @@ func (d *Desktop) runSequence(ctx context.Context, plan sequencePlan, previous *
 		}
 		s.steps += meta.Steps
 		v := meta.Interaction
-		if ctx.Err() != nil || !r.Success || meta.Steps != len(steps) || meta.Window != id || !v.Posted || v.TimedOut ||
+		if ctx.Err() != nil || !r.Success || meta.Steps != len(steps) || meta.Window != id || !v.Posted || v.TimedOut || v.NeedsReview ||
 			!v.OwnChangeObserved || meta.View.ID == "" || meta.View.ID == s.view || !r.hasImage() {
 			return s.stop("Missing stable change or incomplete input.")
 		}

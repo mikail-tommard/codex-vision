@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"time"
 
 	"example.com/codex-vision/internal/config"
@@ -86,7 +87,16 @@ func Connect(ctx context.Context, cfg config.Config, d platform.Desktop, log *sl
 				"include_fields":   object{"type": "boolean"},
 			}}
 		} else if t.Name == "desktop_act" {
-			t.Description = "Act using a fresh foreground view_id. Put 1..12 predictable steps in one call. Use coordinates=image for that exact view. Wheel scroll acts at the current pointer and ignores x/y. If needed, put move to the visible target area before scroll in one call. Never guess after a layout change. Omit timing options for routine edits. Set wait_ms for slow navigation. Inspect completed_steps, verification and the returned image. Reuse its new view_id directly. No refocus or replay."
+			t.Description = "Act from a fresh foreground view_id. Batch 1..12 predictable steps. Use coordinates=image for that exact view. Wheel scroll ignores x/y, move into the target area first if needed. Omit wait_for, wait_ms, settle_ms and image_on_timeout for typing, editing, ordinary clicks or scrolling. response waits for TWO independent changes, only for a separate reply. Use wait_ms for slow navigation. Inspect completed_steps, verification and the new image. Reuse its fresh view_id. No refocus, replay or guessing after layout changes."
+			if schema, ok := t.InputSchema.(object); ok {
+				if props, ok := schema["properties"].(object); ok {
+					// The host always supplies motion, refocus and ordinary settling.
+					delete(props, "motion")
+					delete(props, "refocus")
+					delete(props, "settle_ms")
+					props["wait_ms"] = object{"type": "integer", "minimum": 100, "maximum": 30000, "description": "Optional extended wait only for slow navigation or a known slow response"}
+				}
+			}
 		} else if t.Name == "window_focus" {
 			t.Description = "Activate the explicitly requested allowlisted window by ID from the inventory or window_list. No prior foreground view is needed. Stop on failure. Reuse the returned desktop_observe if present. Otherwise observe before input."
 		}
@@ -143,14 +153,19 @@ func imageURL(mime string, image []byte) string {
 // several seconds. Keep explicit waits and readiness checks intact. A timeout
 // still means an uncertain outcome and never authorizes a retry.
 func actionTiming(args object, speed string, timeoutMS int) {
-	if _, ok := args["wait_ms"]; !ok {
+	for _, k := range []string{"ready_when", "expect", "watch_region", "wait_for", "wait_ms", "settle_ms", "image_on_timeout"} {
+		if args[k] == nil {
+			delete(args, k)
+		}
+	}
+	if ms := args["wait_ms"]; ms == nil || ms == 0 || ms == float64(0) {
 		limit := 3500
 		if speed == "rapid" && args["wait_for"] != "response" && args["expect"] == nil && args["ready_when"] == nil {
 			limit = 1100
 		}
 		args["wait_ms"] = min(limit, max(100, timeoutMS-500))
 	}
-	if _, ok := args["settle_ms"]; !ok {
+	if ms := args["settle_ms"]; ms == nil || ms == 0 || ms == float64(0) {
 		args["settle_ms"] = map[string]int{"rapid": 100, "fast": 200, "smooth": 350}[speed]
 	}
 }
@@ -260,7 +275,7 @@ func (d *Desktop) call(ctx context.Context, name string, raw json.RawMessage, sp
 					if name == "desktop_act" {
 						var interaction map[string]json.RawMessage
 						if json.Unmarshal(meta["interaction"], &interaction) == nil && interaction != nil {
-							out.skipPassive = speed == "rapid" && string(interaction["timed_out"]) == "true"
+							out.skipPassive = string(interaction["timed_out"]) == "true" || string(interaction["needs_review"]) == "true"
 							delete(interaction, "timings")
 							meta["interaction"], _ = json.Marshal(interaction)
 						}
@@ -308,6 +323,9 @@ type mark struct {
 	Height int     `json:"height,omitempty"`
 	Label  string  `json:"label,omitempty"`
 	Color  string  `json:"color,omitempty"`
+	Detail string  `json:"detail,omitempty"`
+	Size   string  `json:"size,omitempty"`
+	Side   string  `json:"side,omitempty"`
 }
 
 func markTool() object {
@@ -316,20 +334,29 @@ func markTool() object {
 		"kind":   object{"type": "string", "enum": []string{"pointer", "ring", "box", "note", "stroke", "arrow"}},
 		"points": object{"type": "array", "minItems": 1, "maxItems": 64, "items": object{"type": "array", "minItems": 2, "maxItems": 2, "items": coordinate}},
 		"x":      coordinate, "y": coordinate, "width": coordinate, "height": coordinate,
-		"label": object{"type": "string", "maxLength": 80},
-		"color": object{"type": "string", "enum": []string{"blue", "mint", "orange", "pink"}},
+		"label":  object{"type": "string", "maxLength": 80},
+		"detail": object{"type": "string", "maxLength": 220, "description": "Optional short explanation below label, in the user's language"},
+		"color":  object{"type": "string", "enum": []string{"blue", "mint", "green", "orange", "pink"}},
+		"size":   object{"type": "string", "enum": []string{"small", "normal", "large"}},
+		"side":   object{"type": "string", "enum": []string{"auto", "left", "right", "above", "below"}},
 	}}
 	return object{"type": "function", "name": "vision_mark",
-		"description": "Draw temporary, click-through hints on the last desktop_observe or desktop_act image. Use its view_id and IMAGE pixels. x,y is pointer tip, note anchor or TOP LEFT of ring/box with width,height. For stroke or arrow start at x,y and supply points as 1..64 subsequent absolute [x,y] pairs. Arrowhead at last point. Repeat start to close a contour. Labels optional. Empty marks clears hints. Never clicks.",
+		"description": "Draw click-through hints on the latest image using its view_id and IMAGE pixels. For a callout, set kind=note, x,y on the exact target and write label plus optional detail. The panel places the text nearby and draws the connecting arrow. Use one mark per target. x,y is pointer tip or TOP LEFT of ring/box with width,height. For custom stroke/arrow start at x,y and supply 1..64 subsequent absolute [x,y] pairs. Arrowhead at last point. Repeat start to close a contour. Empty marks clears temporary hints. Never clicks.",
 		"inputSchema": object{"type": "object", "additionalProperties": false, "required": []string{"view_id", "marks"}, "properties": object{
 			"view_id": object{"type": "string"}, "marks": object{"type": "array", "maxItems": 8, "items": shape}}}}
 }
 
 func project(m mark, v mcpserver.LiveView) (mark, error) {
 	bad := errors.New("invalid shape or outside image")
-	if !slices.Contains([]string{"pointer", "ring", "box", "note", "stroke", "arrow"}, m.Kind) || !slices.Contains([]string{"", "mint", "blue", "orange", "pink"}, m.Color) || len([]rune(m.Label)) > 80 {
+	if !slices.Contains([]string{"pointer", "ring", "box", "note", "stroke", "arrow"}, m.Kind) ||
+		!slices.Contains([]string{"", "mint", "blue", "green", "orange", "pink"}, m.Color) ||
+		!slices.Contains([]string{"", "small", "normal", "large"}, m.Size) ||
+		!slices.Contains([]string{"", "auto", "left", "right", "above", "below"}, m.Side) ||
+		len([]rune(m.Label)) > 80 || len([]rune(m.Detail)) > 220 {
 		return mark{}, bad
 	}
+	m.Label = strings.Join(strings.Fields(m.Label), " ")
+	m.Detail = strings.Join(strings.Fields(m.Detail), " ")
 	if m.Kind == "ring" || m.Kind == "box" {
 		if m.Width <= 0 || m.Height <= 0 {
 			return mark{}, bad

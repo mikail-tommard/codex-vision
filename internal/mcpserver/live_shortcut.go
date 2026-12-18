@@ -14,7 +14,32 @@ import (
 // or a screen string. Only the explicit text search needs an image.
 // All input uses the ordinary action pipeline, including native revalidation.
 func (s *Service) LiveShortcut(ctx context.Context, kind, label, speed string) (platform.Rect, error) {
-	return s.liveShortcut(ctx, kind, label, speed, 1)
+	return s.liveShortcut(ctx, kind, label, speed, 1, nil)
+}
+
+// LiveButton holds one observed control, never a click or an authorization.
+// The panel discards it on a changed transcript, scope, timeout or new turn.
+type LiveButton struct {
+	window  platform.Window
+	control platform.UIControl
+	context *platform.UIContext
+	until   time.Time
+}
+
+func (s *Service) PreviewButton(ctx context.Context, label string) (platform.Rect, *LiveButton, error) {
+	var button LiveButton
+	r, err := s.liveShortcut(ctx, "hint", label, "rapid", 1, &button)
+	if err != nil || button.context == nil || button.control.Identity == "" {
+		return r, nil, err
+	}
+	return r, &button, nil
+}
+
+func (s *Service) UseLiveButton(ctx context.Context, kind, label, speed string, candidate *LiveButton) (platform.Rect, error) {
+	if candidate == nil || (kind != "point" && kind != "click") {
+		return platform.Rect{}, errors.New("invalid prepared button")
+	}
+	return s.liveShortcut(ctx, kind, label, speed, 1, candidate)
 }
 
 // LiveNavigation is restricted to a final, explicit panel command. It never
@@ -25,13 +50,13 @@ func (s *Service) LiveNavigation(ctx context.Context, kind, speed string, count 
 	}
 	switch kind {
 	case "up", "down", "PAGEUP", "PAGEDOWN", "TAB":
-		_, err := s.liveShortcut(ctx, kind, "", speed, count)
+		_, err := s.liveShortcut(ctx, kind, "", speed, count, nil)
 		return err
 	}
 	return errors.New("unsupported repeated navigation")
 }
 
-func (s *Service) liveShortcut(ctx context.Context, kind, label, speed string, count int) (platform.Rect, error) {
+func (s *Service) liveShortcut(ctx context.Context, kind, label, speed string, count int, candidate *LiveButton) (platform.Rect, error) {
 	var empty platform.Rect
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(s.Config.TimeoutMS)*time.Millisecond)
 	defer cancel()
@@ -89,17 +114,29 @@ func (s *Service) liveShortcut(ctx context.Context, kind, label, speed string, c
 			return empty, errors.New("invalid label")
 		}
 		const limit = 500
-		raw, err := s.readControls(ctx, w, limit)
-		if err != nil || raw.Truncated {
-			return empty, errors.New("incomplete controls")
-		}
 		var button *platform.UIControl
-		for i, c := range raw.Controls {
-			if c.Role == "AXButton" && strings.EqualFold(c.Label, label) {
-				if button != nil {
-					return empty, errors.New("ambiguous button")
+		var document *platform.UIContext
+		if candidate != nil && kind != "hint" {
+			// Skip only discovery. The ordinary input gate still resolves
+			// the document, unique selector and identity AFTER any approval.
+			if time.Now().After(candidate.until) || !sameAgentWindow(candidate.window, w) ||
+				candidate.window.Title != w.Title || !strings.EqualFold(candidate.control.Label, label) {
+				return empty, errors.New("speech target changed")
+			}
+			button, document = &candidate.control, candidate.context
+		} else {
+			raw, err := s.readControls(ctx, w, limit)
+			if err != nil || raw.Truncated {
+				return empty, errors.New("incomplete controls")
+			}
+			document = raw.Context
+			for i, c := range raw.Controls {
+				if c.Role == "AXButton" && strings.EqualFold(c.Label, label) {
+					if button != nil {
+						return empty, errors.New("ambiguous button")
+					}
+					button = &raw.Controls[i]
 				}
-				button = &raw.Controls[i]
 			}
 		}
 		if button == nil || !w.Bounds.Includes(button.Bounds) {
@@ -107,14 +144,18 @@ func (s *Service) liveShortcut(ctx context.Context, kind, label, speed string, c
 		}
 		target = button.Bounds
 		if kind == "hint" {
+			if candidate != nil {
+				*candidate = LiveButton{window: w, control: *button, context: document, until: time.Now().Add(time.Second)}
+			}
 			return target, nil
 		}
-		if button.Enabled == nil || !*button.Enabled || button.Identity == "" || raw.Context == nil {
+		if button.Enabled == nil || !*button.Enabled || button.Identity == "" || document == nil {
 			return empty, errors.New("button disabled or no native identity")
 		}
 		a.ControlExpected = button
-		a.ContextExpected = raw.Context
+		a.ContextExpected = document
 		a.ControlUniqueSelector = true
+		a.ControlFoldLabel = true
 		a.ControlMaxNodes = limit
 		a.X, a.Y = target.X+target.Width/2, target.Y+target.Height/2
 		a.Tool = "mouse_move"

@@ -30,6 +30,7 @@ type DesktopStep struct {
 	Text              string           `json:"text,omitempty" jsonschema:"type: 1..4096 Unicode code points; batch total at most 16384 UTF-8 bytes. No automatic splitting or submission"`
 }
 type DesktopBatchArgs struct {
+	reviewEdit     bool
 	Expect         *ExpectedState `json:"expect,omitempty" jsonschema:"Optional exact native UI postcondition; mutually exclusive with ready_when"`
 	WaitFor        string         `json:"wait_for,omitempty" jsonschema:"change (default) for navigation; response for a stable own change followed by another stable change. AX ready_when takes precedence. Visual changes do not prove an opponent response"`
 	ResultMode     string         `json:"result_mode,omitempty" jsonschema:"auto (default): text on confirmed AX readiness, otherwise image. image: always inspect final visual state. Use image when the next decision needs new visual information, e.g. games"`
@@ -243,8 +244,14 @@ func (v *Service) runDesktopBatch(ctx context.Context, a DesktopBatchArgs, befor
 	var pointerMS int64
 	var delayMS int64
 	pointerSteps := 0
+	var reviewAt *platform.Point
+	if a.reviewEdit && beforeStep != nil && a.Motion == "rapid" && a.WaitFor == "change" &&
+		a.Expect == nil && a.ReadyWhen == nil && !a.ImageOnTimeout && ready == nil {
+		reviewAt = v.liveEditPoint(ctx, w, steps)
+	}
 	interaction, status, frame, err := v.Observer.ActAndWait(ctx, a.ID, observation.ActionWaitOptions{
 		Interactive: v.ForegroundCapture && a.Motion == "rapid",
+		ReviewAt:    reviewAt,
 		FocusDetail: v.ForegroundCapture && beforeStep != nil && a.Motion == "rapid" && a.ResultMode == "auto",
 		Settle:      time.Duration(a.SettleMS) * time.Millisecond, Wait: time.Duration(a.WaitMS) * time.Millisecond,
 		Ready: readyCheck, SingleChange: a.WaitFor == "change", MetadataOnReady: a.ResultMode == "auto",

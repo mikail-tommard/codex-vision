@@ -5,6 +5,26 @@ import Foundation
 enum MediaRequest: Equatable {
     case startNotes, finishNotes, summarize, showNotes, check, sources, followupSources
 
+    // Only the user's question can select the isolated audio reader. Merely
+    // mentioning a video, a player or subtitles is not a request for speech.
+    static func isSpeechQuestion(_ raw: String) -> Bool {
+        guard raw.utf8.count <= 4096 else { return false }
+        let text = raw.lowercased().replacingOccurrences(of: "ё", with: "е")
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber }).joined(separator: " ")
+        if ["это правда", "он прав", "она права", "правда ли это", "это верно", "что ты слышишь",
+            "что слышно", "what do you hear", "is that true"].contains(text) { return true }
+        let start = ["что ", "о чем ", "про что ", "кто ", "какой ", "как ", "почему ", "зачем ",
+                     "объясни ", "перескажи ", "переведи ", "повтори ", "расскажи ", "уточни ",
+                     "what ", "why ", "who ", "how ", "explain ", "translate ", "summarize ", "repeat "]
+        guard start.contains(where: text.hasPrefix) else { return false }
+        return [" говорит", " говорил", " говорят", " сказал", " сказан", " произнес", " обсужда",
+                " имел в виду", " имела в виду", " автор", " лектор", " спикер", " диктор",
+                " в ролике", " в видео", " это видео", " это за речь", " услышал", " слышишь",
+                " фраз", " по аудио", " расшифровк", " последние слова",
+                " said", " say", " speaker", " lecture", " in the video", " last sentence",
+                " last phrase", " transcript", " audio"].contains(where: text.contains)
+    }
+
     static func parse(_ raw: String, listening: Bool) -> Self? {
         guard raw.utf8.count <= 400 else { return nil }
         var text = raw.lowercased().replacingOccurrences(of: "ё", with: "е")
@@ -60,15 +80,20 @@ enum MediaRequest: Equatable {
 // One independent, ephemeral request. Both input and result use private
 // pipes. There is no transcript in argv, the environment or a temp file.
 final class MediaTask {
-    enum Kind: String { case notes, check, sources }
+    enum Kind: String { case notes, check, sources, question }
     private var running: Process?
 
-    func run(_ kind: Kind, transcript: PlaybackTranscript,
+    func run(_ kind: Kind, transcript: PlaybackTranscript, question: String? = nil,
              app: URL = Bundle.main.bundleURL, cli: String? = Session.cli,
              completion: @escaping (String?) -> Void) {
         cancel()
+        var payload = transcript.payload
+        if kind == .question {
+            guard let question, !question.isEmpty, question.utf8.count <= 4096 else { completion(nil); return }
+            payload["question"] = question
+        }
         guard let cli = cli, !transcript.lines.isEmpty,
-              let data = try? JSONSerialization.data(withJSONObject: transcript.payload) else {
+              let data = try? JSONSerialization.data(withJSONObject: payload) else {
             completion(nil)
             return
         }

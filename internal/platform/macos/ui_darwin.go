@@ -16,6 +16,31 @@ import (
 	"unsafe"
 )
 
+// InsertionPoint is advisory only. The batch independently rechecks the
+// active window, control and permissions immediately before posting input.
+func (d *Desktop) InsertionPoint(ctx context.Context, w platform.Window) (platform.Point, bool) {
+	if ctx.Err() != nil || !w.Bounds.Valid() || d.actionPermissions(false).AccessibilityError() != nil {
+		return platform.Point{}, false
+	}
+	d.mu.Lock()
+	var pid int
+	for _, entry := range d.ids {
+		if entry.ID == w.ID && entry.Process == w.Process {
+			pid = entry.PID
+			break
+		}
+	}
+	d.mu.Unlock()
+	if pid <= 0 || ctx.Err() != nil {
+		return platform.Point{}, false
+	}
+	b := w.Bounds
+	var x, y C.int
+	rect := C.cv_capture_rect{x: C.int(b.X), y: C.int(b.Y), width: C.int(b.Width), height: C.int(b.Height)}
+	ok := C.cv_insertion_point(C.int(pid), rect, C.int(uiTimeout(ctx)), &x, &y)
+	return platform.Point{X: int(x), Y: int(y)}, ok != 0 && ctx.Err() == nil
+}
+
 func (d *Desktop) uiWindow(ctx context.Context, w platform.Window) (uint32, error) {
 	active, err := d.Active(ctx)
 	if err != nil {

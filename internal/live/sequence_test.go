@@ -132,6 +132,61 @@ func TestLocalSequence(t *testing.T) {
 	t.Logf("one model call, five verified steps: %v", time.Since(started).Round(time.Millisecond))
 }
 
+func TestSequenceLabelsAndNudges(t *testing.T) {
+	d, e, view := setupEditor(t)
+	names := []string{"Сценарий", "Бронирование", "Оплата", "Подтверждение", "Тесты", "Запуск"}
+	p, ahead, err := d.compileSequence(raw(object{"view_id": view, "batches": []object{
+		{"steps": []object{{"action": "hotkey", "keys": []string{"SHIFT", "RIGHT"}, "count": 2}}},
+		{"texts": names, "steps": []object{{"action": "press", "key": "TAB"}, {"action": "type"}}},
+	}}), nil)
+	if err != nil || ahead || p.actions != 14 || len(p.batches) != 7 || p.textSize != len(strings.Join(names, "")) {
+		t.Fatal("bad expansion", err, p)
+	}
+	var checked []int
+	p.verified = func(n int) { checked = append(checked, n) }
+	state := d.runSequence(t.Context(), p, nil, "desktop", "rapid")
+	if !state.result.Success || state.completed != 7 || len(checked) != 7 || len(e.Actions) != 14 {
+		t.Fatal("unverified sequence", state.completed, checked, len(e.Actions), state.result.Items[0]["text"])
+	}
+	for i := 0; i < 2; i++ {
+		if e.Actions[i].Tool != "keyboard_hotkey" || strings.Join(e.Actions[i].Keys, "+") != "SHIFT+RIGHT" {
+			t.Fatal("wrong nudge", e.Actions[i])
+		}
+	}
+	for i, name := range names {
+		if e.Actions[2+2*i].Tool != "keyboard_press" || e.Actions[3+2*i].Text != name || checked[i+1] != i+2 {
+			t.Fatal("wrong label", i)
+		}
+	}
+}
+
+func TestSequenceRejectsInvalidLastLabelBeforeInput(t *testing.T) {
+	d, e, view := setupEditor(t)
+	slot := object{"action": "type"}
+	for _, batch := range []object{
+		{"texts": []string{}, "steps": []object{slot}},
+		{"texts": []string{"valid", ""}, "steps": []object{slot}},
+		{"texts": []string{"valid", "bad\n"}, "steps": []object{slot}},
+		{"texts": []string{"A", "B"}, "repeat": 2, "steps": []object{slot}},
+		{"texts": []string{"A", "B"}, "steps": []object{{"action": "type", "text": "surprise"}}},
+		{"texts": []string{"A", "B"}, "steps": []object{slot, slot}},
+		{"texts": []string{"A", "B"}, "steps": []object{{"action": "press", "key": "TAB"}}},
+		{"steps": []object{{"action": "type", "text": "A", "count": 2}}},
+		{"steps": []object{{"action": "press", "key": "TAB", "count": 2}}},
+		{"steps": []object{{"action": "hotkey", "keys": []string{"CMD", "D"}, "count": 3}}},
+		{"steps": []object{{"action": "press", "key": "RIGHT", "count": 0}}},
+		{"steps": []object{{"action": "press", "key": "RIGHT", "count": 13}}},
+		{"steps": []object{{"action": "press", "key": "RIGHT", "count": 10}}, "repeat": 5},
+	} {
+		if _, _, err := d.compileSequence(raw(object{"view_id": view, "batches": []object{batch}}), nil); err == nil {
+			t.Fatal("unsafe expansion", batch)
+		}
+	}
+	if len(e.Actions) != 0 {
+		t.Fatal("input during validation")
+	}
+}
+
 func TestLocalSequenceValidation(t *testing.T) {
 	d, e, view := setupEditor(t)
 	for _, batches := range []any{

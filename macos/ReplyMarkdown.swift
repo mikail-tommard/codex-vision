@@ -21,7 +21,7 @@ struct ReplyMarkdown {
     private var pale: NSColor {
         theme.paper.dark ? NSColor.white.withAlphaComponent(0.075) : NSColor(srgbRed: 0.92, green: 0.95, blue: 0.99, alpha: 1)
     }
-    private let monospace = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+    private var monospace: NSFont { .monospacedSystemFont(ofSize: 13 + theme.size.offset, weight: .regular) }
 
     func webLink(_ url: URL) -> Bool {
         guard url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty,
@@ -114,7 +114,7 @@ struct ReplyMarkdown {
                                     to out: NSMutableAttributedString) {
         let cols = align.count
         let formatted = rows.enumerated().map { row, values in
-            values.map { inline($0, font: .systemFont(ofSize: row == 0 ? 13 : 14,
+            values.map { inline($0, font: .systemFont(ofSize: (row == 0 ? 13 : 14) + theme.size.offset,
                         weight: row == 0 ? .semibold : .regular), color: row == 0 ? secondary : theme.text) }
         }
         if width < CGFloat(cols) * 114 || (cols == 2 && width < 325) {
@@ -122,7 +122,7 @@ struct ReplyMarkdown {
             if rows.count == 1 {
                 let style = NSMutableParagraphStyle()
                 style.paragraphSpacing = 6
-                paragraph(inline(rows[0].joined(separator: "   "), font: .systemFont(ofSize: 13, weight: .semibold),
+                paragraph(inline(rows[0].joined(separator: "   "), font: .systemFont(ofSize: 13 + theme.size.offset, weight: .semibold),
                                  color: secondary), style: style, to: out)
                 return
             }
@@ -195,13 +195,13 @@ struct ReplyMarkdown {
         style.paragraphSpacing = gap
         style.paragraphSpacingBefore = afterTable ? 11 : 0
         style.lineSpacing = 2.5
-        var font = NSFont.systemFont(ofSize: 14.5)
+        var font = NSFont.systemFont(ofSize: 14.5 + theme.size.offset)
         var color = theme.text
         var body = line
         let hashes = line.prefix(while: { $0 == "#" }).count
         if (1...6).contains(hashes), line.dropFirst(hashes).first == " " {
             body = String(line.dropFirst(hashes+1))
-            font = .systemFont(ofSize: hashes == 1 ? 19 : (hashes == 2 ? 17 : 15), weight: .semibold)
+            font = .systemFont(ofSize: (hashes == 1 ? 19 : (hashes == 2 ? 17 : 15)) + theme.size.offset, weight: .semibold)
             style.paragraphSpacing = 6
         } else if line.hasPrefix("> ") {
             body = String(line.dropFirst(2))

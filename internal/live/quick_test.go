@@ -385,19 +385,133 @@ type buttons struct {
 	*synthetic
 	count       int
 	unavailable bool
+	reads       int
+	changed     string
 }
 
 func (d *buttons) ReadUIContext(ctx context.Context, w platform.Window) (platform.UIContext, error) {
+	if d.changed == "document" {
+		return platform.UIContext{ID: "doc2", Kind: "window"}, ctx.Err()
+	}
 	return platform.UIContext{ID: "doc1", Kind: "window"}, ctx.Err()
 }
+
+func (d *buttons) Active(ctx context.Context) (platform.Window, error) {
+	w, err := d.synthetic.Active(ctx)
+	if d.changed == "window" {
+		w.ID = "another"
+	}
+	return w, err
+}
 func (d *buttons) ReadControls(ctx context.Context, w platform.Window, n int) (platform.ControlSnapshot, error) {
+	d.reads++
 	c, _ := d.ReadUIContext(ctx, w)
 	raw := platform.ControlSnapshot{Context: &c, Truncated: d.unavailable}
 	enabled := true
 	for range d.count {
 		raw.Controls = append(raw.Controls, platform.UIControl{Identity: "button", Role: "AXButton", Label: "Play", Bounds: platform.Rect{X: 10, Y: 20, Width: 100, Height: 30}, Enabled: &enabled})
 	}
+	switch d.changed {
+	case "identity":
+		raw.Controls[0].Identity = "new"
+	case "moved":
+		raw.Controls[0].Bounds.X++
+	case "disabled":
+		enabled = false
+	case "ambiguous":
+		copy := raw.Controls[0]
+		copy.Label, copy.Identity = "PLAY", "other"
+		raw.Controls = append(raw.Controls, copy)
+	}
 	return raw, ctx.Err()
+}
+
+func TestSpeechTargetReusedOnlyWithFreshFinalEvidence(t *testing.T) {
+	for _, mode := range []string{"same", "new_phrase", "window", "document", "identity", "moved", "disabled", "ambiguous", "expired"} {
+		t.Run(mode, func(t *testing.T) {
+			base, desk := testDesktop(t, true)
+			app := &buttons{synthetic: desk, count: 1}
+			d, err := Connect(t.Context(), base.svc.Config, app, base.svc.Log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(d.Close)
+			p := dialogue(t, d)
+			c := command{Type: "preview", Text: "нажми кнопку Play", Preview: 32, Quick: true, Speed: "rapid"}
+			p.commands <- c
+			p.wait(t, "preview")
+			if app.reads != 1 || len(app.Actions) != 0 || len(p.out) != 0 || d.svc.Observer.Status().ID != "" {
+				t.Fatal("partial speech did more than discover one control")
+			}
+			app.changed = mode
+			if mode == "new_phrase" {
+				c.Text = "Покажи центр окна"
+			}
+			if mode == "expired" {
+				p.ticks <- time.Now().Add(2 * time.Second)
+			}
+			c.Type = "submit"
+			p.commands <- c
+			switch mode {
+			case "same", "expired":
+				p.wait(t, "done")
+				reads := 2
+				if mode == "expired" {
+					reads = 3
+				}
+				if app.reads != reads || len(app.Actions) != 1 || app.Actions[0].Tool != "mouse_click" {
+					t.Fatal("missing separate pre-input validation or duplicate discovery", app.reads, len(app.Actions))
+				}
+			case "new_phrase":
+				p.wait(t, "done")
+				if len(app.Actions) != 0 {
+					t.Fatal("draft overrode final words")
+				}
+			default:
+				p.wait(t, "error")
+				if len(app.Actions) != 0 {
+					t.Fatal("stale speech target used")
+				}
+			}
+			if len(p.out) != 0 {
+				t.Fatal("local command reached model")
+			}
+		})
+	}
+}
+
+func TestSpeechWindowPreparationBoundToFinalPhrase(t *testing.T) {
+	d, s := testDesktop(t, false)
+	c := command{Type: "preview", Text: "Какие окна открыты?", Preview: 12, WindowPreview: true, Quick: true}
+	p, ok := d.prepareSpeech(t.Context(), c)
+	if !ok || len(p.windows) == 0 || len(p.marks) != 0 || len(s.Actions) > 0 || d.svc.Observer.Status().ID != "" {
+		t.Fatal("window preparation should only read local inventory")
+	}
+	c.Type = "windows"
+	now := time.Now()
+	if !p.matches(c, now) || p.matches(c, p.until) {
+		t.Fatal("wrong TTL")
+	}
+	for _, mode := range []string{"id", "words", "scope", "quick", "resume", "other"} {
+		changed := c
+		switch mode {
+		case "id":
+			changed.Preview++
+		case "words":
+			changed.Text += "!"
+		case "scope":
+			changed.Scope = "desktop"
+		case "quick":
+			changed.Quick = false
+		case "resume":
+			changed.Resume = true
+		case "other":
+			changed.Type = "live_start"
+		}
+		if p.matches(changed, now) {
+			t.Fatal("draft escaped scope", mode)
+		}
+	}
 }
 func TestQuickTargetRequiresEvidence(t *testing.T) {
 	d, s := testDesktop(t, true)

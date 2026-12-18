@@ -209,6 +209,10 @@ func TestLiveFocusFromInventoryAfterMissingForeground(t *testing.T) {
 		})}
 		return next(t, p.out)["result"].(toolReply)
 	}
+	inventory := invoke("list", "window_list", object{})
+	if !inventory.Success || !strings.Contains(inventory.Items[0]["text"].(string), "mock-window") {
+		t.Fatal("missing window inventory before focus")
+	}
 	first := invoke("read", "desktop_observe", object{})
 	if !strings.Contains(first.Items[0]["text"].(string), "call window_focus once") || len(screen.Actions) != 0 {
 		t.Fatal("initial read lost focus path or attempted input")
@@ -225,6 +229,27 @@ func TestLiveFocusFromInventoryAfterMissingForeground(t *testing.T) {
 	}
 	p.complete("thread", "switch", "ответ", 3000)
 	p.wait(t, "done")
+}
+
+func TestForegroundRestoredBetweenRequestAndFirstTool(t *testing.T) {
+	d, screen := streamDesktop(t)
+	for range 2 {
+		if d.call(t.Context(), "desktop_observe", raw(object{}), "rapid").Success {
+			t.Fatal("expected a foreground gap")
+		}
+	}
+	d.svc.RecheckPanelFocus(t.Context())
+	screen.focused.Store(true)
+	call := panelCall{scope: "desktop", speed: "rapid"}
+	stale := d.panelTool(t.Context(), "desktop_observe", raw(object{}), call)
+	if !stale.Success || stale.Snapshot == nil {
+		t.Fatal("a later call should retain the read-only fallback")
+	}
+	call.first = true
+	fresh := d.panelTool(t.Context(), "desktop_observe", raw(object{}), call)
+	if !fresh.Success || fresh.Snapshot != nil || !fresh.hasImage() || len(screen.Actions) != 0 {
+		t.Fatal("first tool missed the restored foreground or attempted input")
+	}
 }
 
 func TestFocusLossWithActiveStream(t *testing.T) {

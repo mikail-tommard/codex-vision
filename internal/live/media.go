@@ -45,13 +45,30 @@ func mediaRequest(kind string, a audioContext) (prompt, search string, data []by
 	return
 }
 
-func RunMedia(ctx context.Context, executable, kind string, input io.Reader, output io.Writer) error {
+// The same isolated reader also answers a question about playback while
+// another thread has Mac control. Neither the question nor the quoted audio
+// can change tool availability, select a search policy or enter that thread.
+func readMediaRequest(kind string, input io.Reader) (prompt, search string, data []byte, err error) {
 	b, err := io.ReadAll(io.LimitReader(input, 65537))
-	var a audioContext
-	if err != nil || len(b) > 65536 || json.Unmarshal(b, &a) != nil {
-		return errors.New("Не удалось прочитать фрагмент речи")
+	var in struct {
+		audioContext
+		Question string `json:"question"`
 	}
-	prompt, search, data, err := mediaRequest(kind, a)
+	if err != nil || len(b) > 65536 || json.Unmarshal(b, &in) != nil {
+		return "", "", nil, errors.New("Не удалось прочитать фрагмент речи")
+	}
+	if kind != "question" {
+		return mediaRequest(kind, in.audioContext)
+	}
+	if !in.valid() || len(in.Lines) == 0 || len(in.Question) > 4096 || strings.TrimSpace(in.Question) == "" {
+		return "", "", nil, errors.New("Нет вопроса или подходящего фрагмента речи")
+	}
+	data, err = json.Marshal(object{"question": in.Question, "transcript": in.audioContext})
+	return mediaRules + "\nОтветь на вопрос пользователя в поле question о репликах из поля transcript. Доступна только расшифровка за последнюю минуту. Если сведений не хватает, скажи об этом. Переводи на запрошенный язык.", "disabled", data, err
+}
+
+func RunMedia(ctx context.Context, executable, kind string, input io.Reader, output io.Writer) error {
+	prompt, search, data, err := readMediaRequest(kind, input)
 	if err != nil {
 		return err
 	}

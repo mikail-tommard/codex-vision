@@ -217,10 +217,22 @@ func (d *Desktop) scopeTool(ctx context.Context, name string, raw json.RawMessag
 			}
 			args["window_id"] = scope
 			raw, _ = json.Marshal(args)
-		case "desktop_act": // requires a valid foreground view from desktop_observe
+		case "desktop_act":
+			var args struct {
+				View string `json:"view_id"`
+			}
+			if json.Unmarshal(raw, &args) != nil || !d.svc.LiveViewInWindow(args.View, scope) {
+				return message(false, "Missing current view of the selected window. Do not retry input.")
+			}
 		default:
 			return message(false, "Unavailable with one window selected")
 		}
+	}
+	// A window can finish appearing between the panel submission and the
+	// first tool. Recheck a latched guard before returning a read-only
+	// fallback. This cannot replay an action, or unlock a different target.
+	if call.first && (name == "desktop_observe" || name == "window_focus") {
+		d.svc.RecheckPanelFocus(ctx)
 	}
 	reply := d.call(ctx, name, raw, call.speed)
 	if name != "desktop_observe" || reply.Success || ctx.Err() != nil || len(reply.Items) == 0 {

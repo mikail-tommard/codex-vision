@@ -536,6 +536,52 @@ static id uiAttribute(AXUIElementRef element,CFStringRef name){
  return CFBridgingRelease(value);
 }
 static NSString *uiString(id value){if(![value isKindOfClass:NSString.class])return @"";NSString *text=value;return text.length>512?[text substringToIndex:512]:text;}
+// Optional geometry hint. No value, selected text or character data is read.
+// Inaccessible/slow applications simply retain the regular visual wait.
+static id editAttribute(AXUIElementRef element, CFStringRef name, NSTimeInterval deadline) {
+ NSTimeInterval left=deadline-NSProcessInfo.processInfo.systemUptime;
+ if(left<0.001||AXUIElementSetMessagingTimeout(element,(float)left)!=kAXErrorSuccess)return nil;
+ CFTypeRef value=NULL;
+ if(AXUIElementCopyAttributeValue(element,name,&value)!=kAXErrorSuccess){if(value)CFRelease(value);return nil;}
+ return CFBridgingRelease(value);
+}
+int cv_insertion_point(int pid,cv_capture_rect expected,int timeout_ms,int *x,int *y){ @autoreleasepool {
+ if(pid<=0||timeout_ms<=0||!AXIsProcessTrusted()||NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier!=pid)return 0;
+ NSTimeInterval deadline=NSProcessInfo.processInfo.systemUptime+MIN(25,timeout_ms)/1000.0;
+ AXUIElementRef app=AXUIElementCreateApplication(pid);if(!app)return 0;
+ id focused=editAttribute(app,kAXFocusedWindowAttribute,deadline);
+ id element=editAttribute(app,kAXFocusedUIElementAttribute,deadline);CFRelease(app);
+ if(!focused||!element||CFGetTypeID((__bridge CFTypeRef)focused)!=AXUIElementGetTypeID()||
+    CFGetTypeID((__bridge CFTypeRef)element)!=AXUIElementGetTypeID())return 0;
+ AXUIElementRef field=(__bridge AXUIElementRef)element,window=(__bridge AXUIElementRef)focused;
+ pid_t owner=0;
+ if(AXUIElementGetPid(field,&owner)!=kAXErrorSuccess||owner!=pid)return 0;
+ id parent=editAttribute(field,kAXWindowAttribute,deadline);
+ if(!parent||!CFEqual((__bridge CFTypeRef)parent,window))return 0;
+ id position=editAttribute(window,kAXPositionAttribute,deadline),size=editAttribute(window,kAXSizeAttribute,deadline);
+ CGRect bounds;
+ if(!position||!size||CFGetTypeID((__bridge CFTypeRef)position)!=AXValueGetTypeID()||
+    CFGetTypeID((__bridge CFTypeRef)size)!=AXValueGetTypeID()||
+    !AXValueGetValue((__bridge AXValueRef)position,kAXValueCGPointType,&bounds.origin)||
+    !AXValueGetValue((__bridge AXValueRef)size,kAXValueCGSizeType,&bounds.size)||
+    !sameBounds(bounds,CGRectMake(expected.x,expected.y,expected.width,expected.height)))return 0;
+ NSString *role=uiString(editAttribute(field,kAXRoleAttribute,deadline));
+ if(![role isEqualToString:@"AXTextArea"]&&![role isEqualToString:@"AXTextField"]&&![role isEqualToString:@"AXComboBox"])return 0;
+ if([uiString(editAttribute(field,kAXSubroleAttribute,deadline)) isEqualToString:@"AXSecureTextField"])return 0;
+ id selection=editAttribute(field,kAXSelectedTextRangeAttribute,deadline);CFRange range;
+ if(!selection||CFGetTypeID((__bridge CFTypeRef)selection)!=AXValueGetTypeID()||
+    !AXValueGetValue((__bridge AXValueRef)selection,kAXValueCFRangeType,&range)||range.location<0||range.length!=0)return 0;
+ NSTimeInterval left=deadline-NSProcessInfo.processInfo.systemUptime;
+ if(left<0.001||AXUIElementSetMessagingTimeout(field,(float)left)!=kAXErrorSuccess)return 0;
+ CFTypeRef box=NULL;CGRect caret=CGRectZero;
+ AXError err=AXUIElementCopyParameterizedAttributeValue(field,kAXBoundsForRangeParameterizedAttribute,(__bridge CFTypeRef)selection,&box);
+ BOOL valid=err==kAXErrorSuccess&&box&&CFGetTypeID(box)==AXValueGetTypeID()&&AXValueGetValue((AXValueRef)box,kAXValueCGRectType,&caret);
+ if(box)CFRelease(box);
+ if(!valid||caret.size.height<=0||caret.size.height>96||caret.size.width<0||caret.size.width>8||
+    !CGRectContainsPoint(bounds,CGPointMake(CGRectGetMidX(caret),CGRectGetMidY(caret)))||
+    NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier!=pid)return 0;
+ *x=(int)floor(CGRectGetMidX(caret));*y=(int)floor(CGRectGetMidY(caret));return 1;
+}}
 static CGRect uiBounds(AXUIElementRef element){
  id position=uiAttribute(element,kAXPositionAttribute),size=uiAttribute(element,kAXSizeAttribute);CGPoint p;CGSize s;
  if(!position||!size||CFGetTypeID((__bridge CFTypeRef)position)!=AXValueGetTypeID()||CFGetTypeID((__bridge CFTypeRef)size)!=AXValueGetTypeID()||!AXValueGetValue((__bridge AXValueRef)position,kAXValueCGPointType,&p)||!AXValueGetValue((__bridge AXValueRef)size,kAXValueCGSizeType,&s))return CGRectZero;

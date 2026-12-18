@@ -6,6 +6,7 @@ enum Paint {
     static func color(_ name: String?) -> NSColor {
         switch name {
         case "mint": return NSColor(srgbRed: 0, green: 0.66, blue: 0.52, alpha: 1)
+        case "green": return NSColor(srgbRed: 0.08, green: 0.73, blue: 0.30, alpha: 1)
         case "orange": return NSColor(srgbRed: 1, green: 0.40, blue: 0.07, alpha: 1)
         case "pink": return NSColor(srgbRed: 0.99, green: 0.17, blue: 0.49, alpha: 1)
         default: return blue
@@ -119,29 +120,16 @@ final class HintsView: NSView {
                 color.setFill()
                 NSBezierPath(ovalIn: rect.insetBy(dx: -4, dy: -4)).fill()
             }
-            guard let label = hint.label, !label.isEmpty else { continue }
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-                .foregroundColor: NSColor.white
-            ]
-            let text = label.components(separatedBy: .newlines).joined(separator: " ") as NSString
-            let size = text.boundingRect(with: NSSize(width: min(280, bounds.width - 44), height: 100),
-                                         options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attributes).size
-            let width = ceil(size.width) + 24, height = ceil(size.height) + 15
-            let x = min(max(8, rect.midX - width / 2), bounds.width - width - 8)
-            let y = rect.maxY + height + 18 < bounds.height ? rect.maxY + 9 : max(8, rect.minY - height - 9)
-            let labelRect = NSRect(x: x, y: y, width: width, height: height)
-            NSGraphicsContext.saveGraphicsState()
-            let shadow = NSShadow()
-            shadow.shadowOffset = NSSize(width: 0, height: -2)
-            shadow.shadowColor = NSColor.black.withAlphaComponent(0.20)
-            shadow.shadowBlurRadius = 9
-            shadow.set()
-            Paint.ink.withAlphaComponent(0.96).setFill()
-            NSBezierPath(roundedRect: labelRect, xRadius: 11, yRadius: 11).fill()
-            NSGraphicsContext.restoreGraphicsState()
-            text.draw(with: labelRect.insetBy(dx: 12, dy: 7), options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attributes)
         }
+        let cards = callouts
+        for card in cards { card.drawLeader() }
+        for card in cards { card.drawBubble() }
+    }
+
+    var visibleArea: NSRect?
+    var obstacles = [NSRect]()
+    var callouts: [HintCallout] {
+        HintCallout.layout(hints, in: bounds, origin: origin, visible: visibleArea, avoiding: obstacles)
     }
 }
 
@@ -207,24 +195,57 @@ final class Overlay {
     private(set) var marks = [Hint]()
     private var hover: Timer?
     private var closePanel: CloseHintPanel?
+    private var optionsPanel: CloseHintPanel?
+    private var calloutFrames = [Int: NSRect]()
+    private var previewStart: Int?
+    private var menuOpen = false
+    var obstacles: () -> [NSRect] = { [] }
     private var hovered: Int?
     private var corridor = NSRect.zero
     private var lastHit: TimeInterval = 0
 
     func show(_ hints: [Hint], dismissible: Bool = true) {
+        let kept = marks.filter(\.pinned)
         clear()
-        guard !hints.isEmpty else { return }
-        marks = hints
+        if !dismissible { previewStart = kept.count }
+        marks = kept + hints.prefix(8)
+        guard !marks.isEmpty else { return }
         redraw()
-        if dismissible {
+        if dismissible || !kept.isEmpty {
             hover = Timer.scheduledTimer(withTimeInterval: 0.075, repeats: true) { [weak self] _ in
                 self?.updateHover()
             }
         }
-        expiry = Timer.scheduledTimer(withTimeInterval: 14, repeats: false) { [weak self] _ in self?.clear() }
+        scheduleExpiry()
+    }
+
+    func clearTemporary() {
+        if marks.contains(where: { !$0.pinned }) { show([]) }
+    }
+
+    // A reply may be laid out after the assistant has drawn its annotations.
+    // Only reflow labels if an actual panel now covers one of them.
+    func avoidPanels() {
+        guard !menuOpen, !calloutFrames.isEmpty else { return }
+        let visible = obstacles()
+        if calloutFrames.values.contains(where: { card in visible.contains(where: { card.intersects($0) }) }) {
+            redraw()
+        }
+    }
+
+    private func scheduleExpiry() {
+        expiry?.invalidate()
+        guard marks.contains(where: { !$0.pinned }) else { return }
+        expiry = Timer.scheduledTimer(withTimeInterval: 14, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            if self.menuOpen || self.hovered != nil { self.scheduleExpiry() }
+            else { self.clearTemporary() }
+        }
     }
 
     private func redraw() {
+        endHover()
+        calloutFrames.removeAll()
         panels.forEach { $0.orderOut(nil) }
         panels.removeAll()
         guard let main = NSScreen.screens.first else { return }
@@ -240,6 +261,16 @@ final class Overlay {
             let view = HintsView(frame: NSRect(origin: .zero, size: screen.frame.size))
             view.hints = marks
             view.origin = origin
+            func local(_ r: NSRect) -> NSRect {
+                NSRect(x: r.minX - screen.frame.minX, y: screen.frame.maxY - r.maxY, width: r.width, height: r.height)
+            }
+            view.visibleArea = local(screen.visibleFrame)
+            view.obstacles = obstacles().map(local)
+            for card in view.callouts {
+                let r = card.frame
+                calloutFrames[card.index] = NSRect(x: screen.frame.minX + r.minX, y: screen.frame.maxY - r.maxY,
+                                                  width: r.width, height: r.height)
+            }
             window.contentView = view
             window.orderFrontRegardless()
             panels.append(window)
@@ -247,26 +278,36 @@ final class Overlay {
     }
 
     func updateHover(at mouse: NSPoint = NSEvent.mouseLocation) {
-        guard let main = NSScreen.screens.first, NSEvent.pressedMouseButtons == 0 else { return }
+        guard !menuOpen, cursor == nil, let main = NSScreen.screens.first, NSEvent.pressedMouseButtons == 0 else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        if let button = closePanel, button.isVisible, button.frame.insetBy(dx: -5, dy: -5).contains(mouse) {
+        if [closePanel, optionsPanel].compactMap({ $0 }).contains(where: {
+            $0.isVisible && $0.frame.insetBy(dx: -5, dy: -5).contains(mouse)
+        }) {
             lastHit = now
             return
         }
         let point = NSPoint(x: mouse.x, y: main.frame.maxY - mouse.y)
-        guard let index = marks.lastIndex(where: { $0.containsPointer(point) }),
+        let limit = previewStart ?? marks.count
+        let label = marks.indices.last { $0 < limit && calloutFrames[$0]?.contains(mouse) == true }
+        guard let index = label ?? marks.indices.last(where: { $0 < limit && marks[$0].containsPointer(point) }),
               let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) else {
             // Give the pointer time to travel from the line to its close button.
             if !corridor.contains(mouse) || now - lastHit > 1.25 { endHover() }
             return
         }
         lastHit = now
-        let frame = marks[index].closeFrame(in: screen.visibleFrame, top: main.frame.maxY)
+        let area = screen.visibleFrame
+        var frame = marks[index].closeFrame(in: area, top: main.frame.maxY)
+        let card = calloutFrames[index]
+        if let card, area.intersects(card) {
+            frame.origin = NSPoint(x: min(area.maxX - 24, card.maxX - 10), y: min(area.maxY - 24, card.maxY - 8))
+        }
         if hovered == index && closePanel?.frame == frame { return }
         hovered = index
         let bounds = marks[index].extent
         corridor = NSRect(x: bounds.minX, y: main.frame.maxY - bounds.maxY,
                           width: bounds.width, height: bounds.height).union(frame).insetBy(dx: -18, dy: -18)
+        if let card { corridor = corridor.union(card.insetBy(dx: -8, dy: -8)) }
         if closePanel == nil {
             let window = CloseHintPanel(size: frame.size)
             window.hasShadow = false
@@ -283,11 +324,32 @@ final class Overlay {
         }
         closePanel?.setFrame(frame, display: false)
         closePanel?.orderFrontRegardless()
+        if card != nil {
+            if optionsPanel == nil {
+                let window = CloseHintPanel(size: frame.size)
+                window.hasShadow = false
+                window.level = .floating
+                let button = panelButton("ellipsis.circle.fill", "Закрепить или изменить подсказку", 19)
+                button.frame = NSRect(origin: .zero, size: frame.size)
+                button.wantsLayer = true
+                button.layer?.cornerRadius = 11
+                button.layer?.backgroundColor = NSColor.white.cgColor
+                button.target = self
+                button.action = #selector(hintMenu(_:))
+                window.contentView = button
+                optionsPanel = window
+            }
+            optionsPanel?.setFrame(frame.offsetBy(dx: -24, dy: 0), display: false)
+            optionsPanel?.orderFrontRegardless()
+        } else {
+            optionsPanel?.orderOut(nil)
+        }
     }
 
     private func endHover() {
         guard hovered != nil else { return }
         closePanel?.orderOut(nil)
+        optionsPanel?.orderOut(nil)
         hovered = nil
     }
 
@@ -299,7 +361,60 @@ final class Overlay {
         guard marks.indices.contains(index) else { return }
         endHover()
         marks.remove(at: index)
+        if let start = previewStart, index < start { previewStart = start - 1 }
         if marks.isEmpty { clear() } else { redraw() }
+    }
+
+    func change(at index: Int, _ change: HintChange) {
+        guard marks.indices.contains(index), index < (previewStart ?? marks.count) else { return }
+        switch change {
+        case .pin(let value):
+            guard !value || marks[index].pinned || marks.filter(\.pinned).count < 8 else { return }
+            marks[index].pinned = value
+        case .color(let value): marks[index].color = value
+        case .size(let value): marks[index].size = value
+        case .side(let value): marks[index].side = value
+        }
+        redraw()
+        scheduleExpiry()
+    }
+
+    @objc private func hintMenu(_ sender: NSButton) {
+        guard let index = hovered, marks.indices.contains(index) else { return }
+        let hint = marks[index]
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        func add(_ parent: NSMenu, _ name: String, _ change: HintChange, selected: Bool = false) -> NSMenuItem {
+            let item = parent.addItem(withTitle: name, action: #selector(editHint(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = change
+            item.state = selected ? .on : .off
+            return item
+        }
+        let pin = add(menu, hint.pinned ? "Открепить" : "Закрепить", .pin(!hint.pinned))
+        pin.isEnabled = hint.pinned || marks.filter(\.pinned).count < 8
+        menu.addItem(.separator())
+        func choices(_ title: String, _ options: [(String, String)], current: String, change: (String) -> HintChange) {
+            let sub = NSMenu()
+            let item = menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
+            item.submenu = sub
+            for (name, value) in options {
+                _ = add(sub, name, change(value), selected: current == value)
+            }
+        }
+        choices("Цвет", [("Синий","blue"), ("Мятный","mint"), ("Зелёный","green"),
+                         ("Оранжевый","orange"), ("Розовый","pink")], current: hint.color ?? "blue", change: HintChange.color)
+        choices("Размер", [("Мелкий","small"), ("Обычный","normal"), ("Крупный","large")],
+                current: hint.size ?? "normal", change: HintChange.size)
+        choices("Расположение", [("Автоматически","auto"), ("Слева","left"), ("Справа","right"),
+                                 ("Сверху","above"), ("Снизу","below")], current: hint.side ?? "auto", change: HintChange.side)
+        menuOpen = true
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -3), in: sender)
+        menuOpen = false
+    }
+
+    @objc private func editHint(_ sender: NSMenuItem) {
+        if let index = hovered, let edit = sender.representedObject as? HintChange { change(at: index, edit) }
     }
 
     func clear() {
@@ -307,6 +422,9 @@ final class Overlay {
         hover?.invalidate()
         endHover()
         closePanel = nil
+        optionsPanel = nil
+        calloutFrames.removeAll()
+        previewStart = nil
         marks.removeAll()
         panels.forEach { $0.orderOut(nil) }
         panels.removeAll()
@@ -317,6 +435,7 @@ final class Overlay {
         cursor?.orderOut(nil)
         cursor = nil
         guard enabled else { return }
+        endHover()
         let size = NSSize(width: 48, height: 48)
         let window = FloatingPanel(size: size, passive: true)
         window.level = .floating

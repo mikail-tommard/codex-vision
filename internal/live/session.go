@@ -23,6 +23,7 @@ type command struct {
 	Model         string        `json:"model"`
 	Priority      bool          `json:"priority"`
 	Preview       uint64        `json:"preview_id"`
+	WindowPreview bool          `json:"prepare_windows,omitempty"`
 	Scope         string        `json:"scope"`
 	Live          bool          `json:"live"`
 	Audio         *audioContext `json:"audio,omitempty"`
@@ -32,8 +33,50 @@ type command struct {
 }
 
 type previewResult struct {
-	id    uint64
-	marks []mark
+	id           uint64
+	words, scope string
+	marks        []mark
+	button       *mcpserver.LiveButton
+	windows      []panelWindow
+	until        time.Time
+}
+
+func (p previewResult) matches(c command, now time.Time) bool {
+	return c.Quick && c.Preview != 0 && c.Preview == p.id && c.Text == p.words && c.Scope == p.scope &&
+		!c.Resume && now.Before(p.until) && (c.Type == "submit" || c.Type == "windows")
+}
+
+// Drafts are read-only. No action, model request, OCR or image capture
+// is reachable here, including when a partial phrase sounds imperative.
+func (d *Desktop) prepareSpeech(ctx context.Context, c command) (previewResult, bool) {
+	p := previewResult{id: c.Preview, words: c.Text, scope: c.Scope}
+	if c.WindowPreview {
+		var err error
+		p.windows, err = d.windows(ctx)
+		if err != nil {
+			return previewResult{}, false
+		}
+	} else {
+		q := speechHint(c.Text)
+		switch {
+		case buttonHint(q.kind):
+			rect, button, err := d.svc.PreviewButton(ctx, q.label)
+			if err != nil {
+				return previewResult{}, false
+			}
+			p.marks, p.button = shortcutResult(q, rect, nil).Marks, button
+		case q.kind == "center":
+			rect, err := d.svc.LiveShortcut(ctx, "center", "", "rapid")
+			if err != nil {
+				return previewResult{}, false
+			}
+			p.marks = shortcutResult(q, rect, nil).Marks
+		default:
+			return previewResult{}, false
+		}
+	}
+	p.until = time.Now().Add(800 * time.Millisecond)
+	return p, ctx.Err() == nil
 }
 
 const startTimeoutMessage = "Codex не подтвердил запуск задачи за 30 секунд."
@@ -41,6 +84,8 @@ const startTimeoutMessage = "Codex не подтвердил запуск зад
 type turn struct {
 	history                     *conversation
 	question, answer            string
+	reply                       replyStream
+	firstTool                   time.Time
 	lastProgress                time.Time
 	waitNotice                  int
 	longestWait, retries        int
@@ -79,6 +124,7 @@ type turn struct {
 	frames                      int
 	job                         *job
 	calls                       map[string]bool
+	foregroundAttempted         bool
 	steer                       map[string]bool // outstanding human corrections
 }
 type job struct {
@@ -139,10 +185,16 @@ type notice struct {
 		Error  *turnError `json:"error"`
 	} `json:"turn"`
 	Item struct {
-		ID     string `json:"id"`
-		Type   string `json:"type"`
-		Text   string `json:"text"`
-		Phase  string `json:"phase"`
+		ID         string `json:"id"`
+		Type       string `json:"type"`
+		Text       string `json:"text"`
+		Phase      string `json:"phase"`
+		Moderation *struct {
+			Moderated bool `json:"moderated"`
+			Display   *struct {
+				Mode string `json:"mode"`
+			} `json:"display"`
+		} `json:"moderation"`
 		Action struct {
 			Type string `json:"type"`
 			URL  string `json:"url"`
@@ -280,6 +332,7 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 	progress := make(chan sequenceProgress, 12)
 	previews := make(chan previewResult, 1)
 	var previewID uint64
+	var prepared previewResult
 	var captionSequence uint64
 	var planSequence uint64
 	var cancelPreview context.CancelFunc
@@ -410,6 +463,9 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 				ready()
 			}
 		case now := <-ticks:
+			if prepared.id != 0 && !now.Before(prepared.until) {
+				prepared = previewResult{}
+			}
 			usage.poll(l, now, false, emit)
 			if d.svc.Session.ObservationError() != nil {
 				return errors.New("Аварийная остановка. Проверьте stop-файл и перезапустите приложение.")
@@ -466,8 +522,11 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 				emit(object{"type": "sequence_progress", "count": p.checked, "total": active.sequenceTotal})
 			}
 		case result := <-previews:
-			if active == nil && result.id == previewID && d.svc.Session.ObservationError() == nil {
-				emit(object{"type": "preview", "preview_id": result.id, "marks": result.marks})
+			if active == nil && result.id == previewID && d.svc.Session.ObservationError() == nil && time.Now().Before(result.until) {
+				prepared = result
+				if len(result.marks) > 0 {
+					emit(object{"type": "preview", "preview_id": result.id, "marks": result.marks})
+				}
 				clearPreview()
 			}
 		case c, ok := <-commands:
@@ -505,6 +564,11 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 				}
 				continue
 			}
+			var draft previewResult
+			if active == nil && prepared.matches(c, time.Now()) && d.svc.Session.ObservationError() == nil {
+				draft = prepared
+			}
+			prepared = previewResult{}
 			clearPreview()
 			previous := recent
 			if c.Type != "preview" {
@@ -537,34 +601,37 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 					emit(object{"type": "warning", "text": "Выбор окна доступен между задачами."})
 					continue
 				}
-				entries, err := d.windows(ctx)
+				entries := draft.windows
+				var err error
+				if entries == nil {
+					entries, err = d.windows(ctx)
+				}
 				if err != nil {
 					emit(object{"type": "warning", "text": "Не удалось получить список окон."})
 					continue
 				}
 				emit(object{"type": "windows", "windows": entries})
 			case "preview":
-				// Unfinished speech can ONLY show a local hint. Never start a
-				// turn, capture pixels or grant input based on partial speech.
-				q := speechHint(c.Text)
-				if active != nil || c.Preview == 0 || q.kind == "" {
+				if active != nil || c.Preview == 0 || !c.Quick || c.Text == "" || len(c.Text) > 400 ||
+					(c.Scope != "" && c.Scope != "desktop") || (!c.WindowPreview && speechHint(c.Text).kind == "") {
 					continue
 				}
 				run, cancel := context.WithTimeout(ctx, 220*time.Millisecond)
 				previewID, cancelPreview = c.Preview, cancel
-				go func(id uint64) {
+				go func(c command) {
 					defer cancel()
-					res := d.quick(run, q, "rapid")
-					if !res.Success || len(res.Marks) == 0 || run.Err() != nil {
+					res, ok := d.prepareSpeech(run, c)
+					if !ok {
 						return
 					}
 					select {
-					case previews <- previewResult{id, res.Marks}:
+					case previews <- res:
 					case <-run.Done():
 					}
-				}(c.Preview)
+				}(c)
 			case "hold":
 				if active != nil && active.stopping.IsZero() {
+					active.reply.discard(emit)
 					active.hold(d)
 					emit(object{"type": "held"})
 				}
@@ -622,6 +689,7 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 					if active.id != "" {
 						active.progressed(time.Now(), emit)
 					}
+					active.reply.discard(emit)
 					active.hold(d)
 					active.holding = false
 					active.setPanel(c)
@@ -670,7 +738,7 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 						active.job = j
 						emit(object{"type": "tool", "name": "local_" + q.kind})
 						go func() {
-							res := d.quickOn(run, q, j.turn.speed, j.turn.stream)
+							res := d.quickPrepared(run, q, j.turn.speed, j.turn.stream, draft.button)
 							select {
 							case finished <- completion{j, res}:
 							case <-ctx.Done():
@@ -869,7 +937,17 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 					}
 					continue
 				}
+				t.reply.discard(emit)
+				if t.firstTool.IsZero() {
+					t.firstTool = time.Now()
+				}
 				t.calls[n.CallID] = true
+				// Listing windows or reading the desktop inventory is not a
+				// focus attempt. All other calls consume the first-read path.
+				first := !t.foregroundAttempted
+				if n.Tool != "window_list" && n.Tool != "desktop_overview" {
+					t.foregroundAttempted = true
+				}
 				t.progressed(time.Now(), emit)
 				if t.plan != nil && n.Tool != "vision_sequence" {
 					if err := respond(p.ID, message(false, "Collect the pending edits first with vision_sequence after="+t.plan.token)); err != nil {
@@ -960,7 +1038,7 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 				t.job = j
 				emit(object{"type": "tool", "name": n.Tool})
 				frame := t.frameForResult()
-				call := panelCall{speed: t.speed, scope: t.scope, shot: t.snapshot, stream: t.stream, quick: t.quick, first: len(t.calls) == 1}
+				call := panelCall{speed: t.speed, scope: t.scope, shot: t.snapshot, stream: t.stream, quick: t.quick, first: first}
 				prepareInput := t.prepareInput
 				go func() {
 					result := d.panelTool(run, n.Tool, n.Arguments, call)
@@ -1011,6 +1089,7 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 					state = "error"
 					reason = "Уточнение не успело примениться. Отправьте его ещё раз."
 				}
+				active.reply.discard(emit)
 				if state == "done" {
 					history.remember(active.question, active.answer)
 					if active.answeredWindow != "" {
@@ -1018,6 +1097,7 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 					}
 				}
 				d.svc.Log.Info("panel_turn", "outcome", state, "elapsed_ms", time.Since(active.started).Milliseconds(),
+					"first_text_ms", elapsedMS(active.started, active.reply.first), "first_tool_ms", elapsedMS(active.started, active.firstTool),
 					"longest_wait_s", active.longestWait, "cli_retries", active.retries,
 					"context_tokens", history.tokens, "images", history.images, "image_bytes", history.bytes, "tools", len(active.calls))
 				// Only an acknowledged model interruption has a previous turn
@@ -1030,12 +1110,8 @@ func interactOnTicks(ctx context.Context, l *link, thread string, d *Desktop, co
 				}
 				cleanup()
 				emit(object{"type": state, "text": reason, "can_resume": resumableWindow != ""})
-			} else if n.TurnID == active.id && active.stopping.IsZero() && !active.runningSequence() {
-				// Live displays only completed replies. Deltas may belong to commentary.
-				if p.Method == "item/completed" && n.Item.Type == "agentMessage" && n.Item.Phase != "commentary" && n.Item.Text != "" {
-					active.answer = excerpt(n.Item.Text, 1500)
-					emit(object{"type": "answer", "id": n.Item.ID, "text": n.Item.Text})
-				}
+			} else if n.TurnID == active.id && active.stopping.IsZero() && !active.runningSequence() && !active.holding && !active.correctionsPending() {
+				active.handleReply(p.Method, n, emit)
 			}
 		}
 	}

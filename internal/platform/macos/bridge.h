@@ -5,6 +5,7 @@ void cv_service_app_events(void);
 char *cv_monitors(void);
 char *cv_windows(int active);
 typedef struct { int x, y, width, height; } cv_capture_rect;
+int cv_insertion_point(int pid, cv_capture_rect expected, int timeout_ms, int *x, int *y);
 int cv_capture(uint32_t display, cv_capture_rect expected, cv_capture_rect region, int timeout_ms, unsigned char *rgba, size_t length, char **error);
 int cv_capture_window(uint32_t window, int pid, cv_capture_rect bounds, int timeout_ms, unsigned char *rgba, size_t length, char **error);
 int cv_stream_authorized(void);

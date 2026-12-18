@@ -15,6 +15,15 @@ type LiveView struct {
 	Width, Height int
 }
 
+// Scope belongs to the local panel, independent of the model's view ID.
+// The ordinary desktop_act preflight still rechecks the live foreground.
+func (s *Service) LiveViewInWindow(viewID, windowID string) bool {
+	s.views.mu.Lock()
+	defer s.views.mu.Unlock()
+	v := s.views.current
+	return s.ForegroundCapture && v != nil && v.ID == viewID && v.Window.ID == windowID
+}
+
 // OverlayView rejects drawings over a replaced window or a stale image.
 // The panel never obtains a native window handle.
 func (s *Service) OverlayView(ctx context.Context, id string) (LiveView, error) {

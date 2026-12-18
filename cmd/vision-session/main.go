@@ -68,7 +68,7 @@ func run() error {
 	cli := flag.String("codex", "codex", "absolute Codex CLI path or codex on PATH")
 	assist := flag.Bool("assist", false, "allow the input already granted by the local config")
 	synthetic := flag.Bool("mock", false, "synthetic desktop, no access to the Mac")
-	media := flag.String("media", "", "text-only request: notes, check or sources")
+	media := flag.String("media", "", "text-only request: notes, check, sources or question")
 	flag.Parse()
 	if *media != "" {
 		if *assist || *synthetic || *path != "" {

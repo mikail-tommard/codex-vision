@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"image"
 	"time"
+
+	"example.com/codex-vision/internal/platform"
 )
 
 func markerSignature(s Sample, o Options) fingerprint {
@@ -35,7 +37,8 @@ type sampledState struct {
 }
 type ActionWaitOptions struct {
 	Settle, Wait         time.Duration
-	Interactive          bool // local fast panel only, never an MCP argument
+	Interactive          bool            // local fast panel only, never an MCP argument
+	ReviewAt             *platform.Point // optional local edit site, never a success predicate
 	FocusDetail          bool
 	Ready                func(context.Context) (bool, error)
 	SingleChange         bool
@@ -79,6 +82,7 @@ type ActionWaitResult struct {
 	SubsequentChangeObserved bool               `json:"subsequent_change_observed"`
 	MarkerDepartureObserved  bool               `json:"marker_departure_observed"`
 	TimedOut                 bool               `json:"timed_out"`
+	NeedsReview              bool               `json:"needs_review,omitempty"`
 	Stage                    string             `json:"stage"`
 	ResponseVerified         bool               `json:"response_verified"` // Visual predicates never prove game rules or actor identity.
 	RetryAction              bool               `json:"retry_action"`      // Always false; inspect the returned position before any next action.
@@ -267,6 +271,8 @@ func (m *Manager) ActAndWait(ctx context.Context, id string, o ActionWaitOptions
 	serial := m.previewSequence
 	threshold := m.opts.ChangeThreshold
 	hasMarker := m.opts.ReadyRegion != nil
+	canReview := o.ReviewAt != nil && o.Interactive && o.SingleChange && o.Ready == nil && !hasMarker &&
+		o.SuppressTimeoutImage && len(m.opts.IgnoreRegions) == 0 && *m.opts.WatchRegion == m.status.CaptureBounds
 	m.waiters++
 	if o.Interactive {
 		m.interactiveWaiters++
@@ -299,6 +305,10 @@ func (m *Manager) ActAndWait(ctx context.Context, id string, o ActionWaitOptions
 		return result, m.Status(), nil, err
 	}
 	result.Timings.BaselineMS = time.Since(started).Milliseconds()
+	var edit editWatch
+	if canReview {
+		edit = watchEdit(before, *o.ReviewAt)
+	}
 	before.source = nil // only its grid and geometry are needed during input
 	inputStarted = time.Now()
 	result.Attempted = true
@@ -357,6 +367,13 @@ func (m *Manager) ActAndWait(ctx context.Context, id string, o ActionWaitOptions
 		}
 		accepted, changed, _ := stable.filter(anchor, sample.sig, sample.frame.CapturedAt, o.Settle)
 		if changed == 0 || changed < threshold {
+			// A letter may never register on the coarse grid. Its local
+			// appearance is only a cue to request a separate, pinned image.
+			if edit.changed(sample, o.Settle) {
+				result.Stage = "review_small_edit"
+				result.NeedsReview = true
+				break
+			}
 			continue
 		}
 		if o.SingleChange {
@@ -391,7 +408,7 @@ func (m *Manager) ActAndWait(ctx context.Context, id string, o ActionWaitOptions
 		result.Stage = "no_post_action_frame"
 		return result, m.Status(), nil, nil
 	}
-	if result.TimedOut && o.SuppressTimeoutImage {
+	if result.NeedsReview || (result.TimedOut && o.SuppressTimeoutImage) {
 		return result, m.Status(), nil, nil
 	}
 	if result.ReadyConfirmed && o.MetadataOnReady {

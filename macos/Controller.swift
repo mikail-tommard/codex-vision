@@ -26,8 +26,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     private var usage = [UsageWindow]()
     private var permissionCheck: Timer?
     private var preferences: String { settings.string(forKey: "personalInstructions") ?? "" }
-    private var answer = ""
-    private var itemID = ""
+    private var reply = ReplyStream()
+    private var replyTimer: Timer?
     private var connected = false
     private var cancelling = false
     private enum Edit { case typing, speech }
@@ -163,7 +163,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             // Vosk hears «веди» as «введи» in this short audio command.
             if self?.panel.playback == .listening && text.lowercased() == "введи конспект" {
                 self?.submit("Веди конспект")
-            } else { self?.submit(text) }
+            } else { self?.submit(text, spoken: true) }
         }
         voice.onListening = { [weak self] listening in
             self?.panel.preparingVoice = false
@@ -198,6 +198,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             self.stop(manual: true, keepMicrophone: self.pauseVoiceCommands())
         }
         panel.replyTheme = ReplyTheme(settings: settings)
+        overlay.obstacles = { [weak self] in
+            guard let self else { return [] }
+            let windows: [NSWindow?] = [self.panel, self.panel.feedback, self.panel.captionCard, self.panel.strip]
+            return windows.compactMap { window in
+                guard let window, window.isVisible else { return nil }
+                return window.frame.insetBy(dx: -10, dy: -10)
+            }
+        }
         let saved = settings.string(forKey: "panelShortcut").flatMap(PanelShortcut.init(stored:))
         let registered = shortcuts.configure(saved)
         shortcuts.install()
@@ -260,7 +268,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         }
     }
 
-    @objc private func appChanged() { overlay.clear() }
+    @objc private func appChanged() { cancelPreview(); overlay.clear() }
     @objc private func suspend() { hide() }
 
     private func toggle() {
@@ -283,8 +291,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         panel.field.stringValue = ""
         panel.clearMessage()
         panel.orderOut(nil)
-        answer = ""
-        itemID = ""
+        resetReply()
         listing = nil
         questionAfterPick = nil
         setScope("")
@@ -294,7 +301,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         previewTimer?.invalidate()
         draftIntent = nil
         previewID &+= 1
-        if visiblePreview { overlay.clear(); visiblePreview = false }
+        if visiblePreview { overlay.clearTemporary(); visiblePreview = false }
     }
 
     private func previewSpeech(_ phrase: String) {
@@ -309,7 +316,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         previewTimer = Timer.scheduledTimer(withTimeInterval: voice.rapid ? 0.04 : 0.10, repeats: false) { [weak self] _ in
             guard let self = self, self.previewID == id, self.voice.listening,
                   self.quick, !self.panel.busy else { return }
-            self.session.preview(phrase, id: id)
+            self.session.preview(phrase, id: id, scope: self.scope,
+                                 windows: self.draftIntent?.preparesWindowList == true)
         }
     }
 
@@ -425,6 +433,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             return
         }
         invalidateCaptionRequest()
+        resetReply()
         edit = source
         shortcuts.watching = false
         overlay.follow(false)
@@ -432,9 +441,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         panel.status = "Уточните команду…"
     }
 
-    private func submit(_ text: String, routed: Bool = false, resume: Bool = false) {
+    private func submit(_ text: String, routed: Bool = false, resume: Bool = false, spoken: Bool = false) {
         permissionCheck?.invalidate()
         let draft = draftIntent
+        let prepared = spoken && quick && !panel.busy && draft?.matches(text, listening: panel.playback == .listening) == true
+            ? previewID : 0
         cancelPreview()
         if cancelling && MicrophoneCommand.parse(text) == .fullStop {
             voice.stop()
@@ -445,6 +456,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         if Voice.isStop(text) { stop(); return }
         if let command = MicrophoneCommand.parse(text) {
             handleMicrophone(command)
+            return
+        }
+        if !panel.busy, let edit = HintChange.parse(text), let index = overlay.marks.indices.last {
+            overlay.change(at: index, edit)
             return
         }
         if let change = ReplyTheme.Change.parse(text) {
@@ -478,16 +493,20 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         }
         cancelCheck()
         lastClaim = nil
+        if !guide, !panel.busy, !resume, !routed, listening, MediaRequest.isSpeechQuestion(text) {
+            answerSpeechQuestion(text)
+            return
+        }
         if !routed && !panel.busy {
             let request = intent.screen
             switch request {
             case .desktop where scope != "desktop":
                 guard enableDesktop() else { return }
             case .inventory, .editorStatus:
-                requestWindows(request)
+                requestWindows(request, preview: prepared, phrase: text)
                 return
             case .editorView where scope.isEmpty:
-                requestWindows(.editorView, question: text)
+                requestWindows(.editorView, question: text, preview: prepared, phrase: text)
                 return
             default: break
             }
@@ -512,22 +531,21 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             return
         }
         guard session.start(guide: guide) else { return }
-        answer = ""
-        itemID = ""
+        resetReply()
         customMessage = nil
         takeoverApp = nil
         manual = false
         recap?.invalidate()
         panel.clearMessage()
-        overlay.clear()
+        overlay.clearTemporary()
         panel.releaseFocus()
         panel.busy = true
         edit = nil
         panel.status = ""
         shortcuts.watching = !guide
         session.submit(text, speed: speed, feed: feed, quick: quick, model: model, priority: priority,
-                       scope: scope, live: panel.live == .running, audio: computerAudio.current,
-                       panel: captionState, preferences: preferences, resume: resume)
+                       scope: scope, live: panel.live == .running, audio: guide ? computerAudio.current : nil,
+                       panel: captionState, preferences: preferences, resume: resume, preview: prepared)
     }
 
     private func stop(manual: Bool = false, keepMicrophone: Bool = false) {
@@ -544,6 +562,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         guard !cancelling else { return }
         self.manual = manual
         cancelling = true
+        resetReply()
         panel.status = "Останавливаю…"
         panel.clearMessage()
         safetyStop = Timer.scheduledTimer(withTimeInterval: 5, repeats: false) { [weak self] _ in
@@ -558,6 +577,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     }
 
     private func finishTask() {
+        replyTimer?.invalidate()
+        replyTimer = nil
+        if !reply.complete { resetReply() }
         invalidateCaptionRequest()
         playbackUpdate?.invalidate()
         playbackUpdate = nil
@@ -577,9 +599,44 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         panel.display(text, kind: .warning)
     }
 
+    private func resetReply() {
+        replyTimer?.invalidate()
+        replyTimer = nil
+        if panel.feedback?.kind == .answer(reply.id) { panel.clearMessage() }
+        reply = ReplyStream()
+    }
+
     private func showAnswer() {
-        guard !answer.isEmpty, !cancelling else { return }
-        panel.display(answer, kind: .answer(itemID), streaming: panel.busy)
+        guard !cancelling, !holding else { return }
+        let body = reply.visible
+        guard !body.isEmpty else {
+            if panel.feedback?.kind == .answer(reply.id) { panel.clearMessage() }
+            return
+        }
+        let first = panel.feedback?.kind != .answer(reply.id)
+        panel.display(body, kind: .answer(reply.id), streaming: !reply.complete)
+        if first || reply.complete { overlay.avoidPanels() }
+    }
+
+    private func receiveReply(_ e: Event) {
+        guard panel.busy, !holding, !cancelling else { return }
+        let previous = reply.id
+        guard reply.receive(e) else { return }
+        if previous != reply.id || reply.complete {
+            replyTimer?.invalidate()
+            replyTimer = nil
+            if previous != reply.id && panel.feedback?.kind == .answer(previous) { panel.clearMessage() }
+            showAnswer()
+            return
+        }
+        // Paint the first chunk immediately, then coalesce layout and
+        // Markdown work without delaying the authoritative final message.
+        if replyTimer == nil {
+            replyTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: false) { [weak self] _ in
+                self?.replyTimer = nil
+                self?.showAnswer()
+            }
+        }
     }
 
     private func handle(_ e: Event) {
@@ -590,8 +647,17 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             panel.live = .running
             voice.enteredLive()
             panel.status = ""
-            if panel.playback == .starting { startPlayback() }
-            else { resumeWaitingCommand() }
+            if panel.playback == .starting {
+                startPlayback()
+            } else {
+                if panel.playback == .listening {
+                    // A change of input policy replaces only the screen helper.
+                    tray.button?.toolTip = "Codex Vision · LIVE · звук"
+                    voice.finishPlaybackConsent()
+                    renderCaptions()
+                }
+                resumeWaitingCommand()
+            }
         case "live_stopped": endLive()
         case "windows":
             handleWindows(e.windows ?? [])
@@ -634,27 +700,29 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         case "tool":
             let name = e.name ?? ""
             let action = ["desktop_act","vision_sequence","mouse_drag","ui_fill_batch","local_point","local_click"].contains(name)
-            if action || name == "window_focus" { overlay.clear() }
+            if name == "window_focus" { overlay.clear() }
+            else if action { overlay.clearTemporary() }
             overlay.follow(action)
         case "sequence_progress":
             guard panel.busy, !holding, let count = e.count, let total = e.total, count > 0, count <= total else { return }
+            panel.status = "Проверено \(count) из \(total)"
             if count == total { overlay.follow(false) }
         case "tool_end":
             overlay.follow(false)
+            if panel.status.hasPrefix("Проверено ") { panel.status = "" }
         case "marks": overlay.show(e.marks ?? [])
         case "caption_request":
             guard let id = e.id else { return }
             session.captionResult(id: id, result: handleCaptionRequest(e))
-        case "answer":
-            itemID = e.id ?? ""
-            answer = (e.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        case "answer", "answer_delta", "answer_clear":
+            receiveReply(e)
         case "done":
             let wasCancelling = cancelling
             let queued = !cancelling && !holding ? deferredCaptions : nil
             finishTask()
-            let completed = e.local_ms != nil || answer == "✓"
+            let completed = e.local_ms != nil || reply.text == "✓"
             if !wasCancelling && !completed {
-                if answer.isEmpty && customMessage == nil && queued == nil {
+                if reply.text.isEmpty && customMessage == nil && queued == nil {
                     warning("Codex завершил задачу без ответа. Проверьте результат перед новой командой.")
                 } else { showAnswer() }
             }
@@ -688,6 +756,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             takeoverApp = nil
             manual = false
         case "warning":
+            if !reply.complete { resetReply() }
             if listing != nil { listing = nil; questionAfterPick = nil; panel.status = "" }
             customMessage = e.text
             warning(e.text ?? "Проверьте команду.")
@@ -732,8 +801,30 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         if !panel.busy { panel.status = "" }
     }
 
+    // The control thread never receives playback. A user asking about the
+    // speaker gets a separate text-only answer with no desktop or web tools.
+    private func answerSpeechQuestion(_ text: String) {
+        guard let current = computerAudio.current, !current.lines.isEmpty else {
+            warning("За последнюю минуту речь не распознана. Проверьте язык видео.")
+            return
+        }
+        guard confirmUsage() else { return }
+        panel.releaseFocus()
+        panel.clearMessage()
+        checking = true
+        panel.status = "Разбираю речь из видео…"
+        factCheck.run(.question, transcript: current, question: text) { [weak self] answer in
+            guard let self, self.checking, self.panel.playback == .listening else { return }
+            self.checking = false
+            guard !self.panel.busy else { return }
+            self.panel.status = ""
+            if let answer { self.panel.display(answer) }
+            else { self.warning("Не удалось получить ответ о речи из видео.") }
+        }
+    }
+
     private func handleMedia(_ request: MediaRequest) {
-        if !voice.dictating { voice.stop() }
+        if guide && !voice.dictating { voice.stop() }
         switch request {
         case .finishNotes:
             guard notes.recording else {
@@ -784,7 +875,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
 
     private func enablePlayback(show: Bool = false, translate pair: VideoTranslation? = nil, afterApproval: String? = nil) {
         guard !panel.busy, listing == nil, panel.playback == .off, panel.live != .starting else { return }
-        voice.stop()
         panel.show()
         let selected = pair?.source ?? playbackLanguage
         guard OfflineSpeech.available(selected) else {
@@ -799,21 +889,19 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             ? "Включится LIVE для всех мониторов. По запросу можно увидеть и перекрытое окно.\n\n" : ""
         let language = pair?.name ?? (selected == "ru-RU" ? "русский" : "английский")
         if selected == "en-US" { EnglishVideoModel.warm() }
-        let policy = guide ? "Работают только подсказки." : "Панель переключится на «Только подсказки»."
+        let policy = guide
+            ? "В режиме подсказок Codex получает экран и речь за последнюю минуту с обновлениями."
+            : "Управление Mac останется включённым. Вопросы о речи получают только расшифровку за последнюю минуту в отдельном диалоге без управления."
+        let microphone = voice.requested && !voice.dictating && OfflineSpeech.available(voice.language)
+            ? "Включённый микрофон продолжит работу. Через колонки речь из видео может попасть в команды." : "Микрофон не требуется."
         let display = show ? "Покажу запрошенные субтитры." : "Текст и перевод появятся только по вашей команде."
+        voice.pauseForPlaybackConsent()
+        defer { if panel.playback == .off { voice.finishPlaybackConsent() } }
         guard approve("Слышать звук компьютера?",
-            screens + "Mac распознаёт речь приложений. Язык видео — \(language). \(display) Микрофон не требуется. Во время обычной задачи Codex получает экран и речь за последнюю минуту с обновлениями. Для заметок и проверки фактов по команде отправляется только текст. Возможен поиск по публичным фактам. В речь могут попасть личные данные.\n\n\(policy) Кнопка динамика выключает звук, LIVE останавливает всё.",
+            screens + "Mac распознаёт речь приложений. Язык видео — \(language). \(display) \(microphone)\n\n\(policy) Для заметок и проверки фактов отправляется текст. Возможен поиск по публичным фактам. В речь могут попасть личные данные.\n\nКнопка динамика выключает звук, LIVE останавливает всё.",
             action: "Включить") else { return }
         guard panel.isVisible, !panel.busy, listing == nil else { return }
-        // A playback transcript is always handled in a read-only thread.
-        // It cannot enter a thread with tools for posting input.
-        let restart = !guide
-        if restart {
-            session.close()
-            connected = false
-            guide = true
-            panel.guide = true
-        }
+        panel.releaseFocus()
         panel.clearMessage()
         translation = pair
         playbackLanguage = selected
@@ -821,12 +909,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         captionsEnabled = show
         waitingForLive = afterApproval
         panel.playback = .starting
-        if panel.live == .running && !restart { startPlayback() }
+        if panel.live == .running { startPlayback() }
         else { beginLive() }
     }
 
     private func startPlayback() {
-        guard panel.live == .running, panel.isVisible, guide else { stopPlayback(); return }
+        guard panel.live == .running, panel.isVisible else { stopPlayback(); return }
         recap?.invalidate()
         panel.status = "Подключаю звук…"
         computerAudio.start(language: playbackLanguage)
@@ -834,15 +922,19 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
 
     private func playbackChanged(_ state: ComputerAudio.State) {
         panel.playback = state
+        voice.playbackEcho = computerAudio.echoReference
         switch state {
         case .starting: break
         case .listening:
-            guard panel.live == .running, panel.isVisible, guide else { stopPlayback(); return }
+            guard panel.live != .off, panel.isVisible else { stopPlayback(); return }
+            guard panel.live == .running else { return }
+            voice.finishPlaybackConsent()
             panel.status = ""
             tray.button?.toolTip = "Codex Vision · LIVE · звук"
             renderCaptions()
             resumeWaitingCommand()
         case .off:
+            if panel.isVisible && panel.live == .running { voice.finishPlaybackConsent() }
             invalidateCaptionRequest()
             cancelCheck()
             lastClaim = nil
@@ -868,9 +960,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     }
 
     private func schedulePlaybackUpdate() {
-        guard panel.busy, !holding, !cancelling, playbackUpdate?.isValid != true else { return }
+        guard guide, panel.busy, !holding, !cancelling, playbackUpdate?.isValid != true else { return }
         playbackUpdate = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: false) { [weak self] _ in
-            guard let self = self, self.panel.busy, !self.holding, !self.cancelling,
+            guard let self = self, self.guide, self.panel.busy, !self.holding, !self.cancelling,
                   let latest = self.computerAudio.current else { return }
             self.session.updateAudio(latest)
         }
@@ -879,8 +971,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     private func stopPlayback() {
         guard panel.playback != .off else { return }
         waitingForLive = nil
-        computerAudio.stop()
-        panel.playback = .off
+        // A preflight failure can precede the capture source's first state
+        // transition. Clear the pending UI and microphone pause in both cases.
+        if computerAudio.state == .off { playbackChanged(.off) }
+        else { computerAudio.stop() }
         if !panel.busy { panel.status = ""; panel.clearMessage() }
     }
 
@@ -952,7 +1046,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         case .listen:
             cancelCheck()
             if notes.recording { notes.finish() }
-            if voice.requested { voice.stop() }
+            if voice.dictating { voice.stop() }
             if panel.playback == .off { enablePlayback() }
             else { setCaptions(.hide) }
             return
@@ -1072,6 +1166,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
 
     private func endLive(silent: Bool = false) {
         guard panel.live != .off else { return }
+        voice.stop()
         stopPlayback()
         // Close the private pipe before dismissing the indicator. Any late
         // events from the previous process are ignored by Session.accept.
@@ -1082,7 +1177,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         listing = nil
         questionAfterPick = nil
         cancelPreview()
-        voice.stop()
         panel.live = .off
         tray.button?.image = symbol("cursorarrow.rays", 15, .semibold)
         finishTask()
@@ -1100,7 +1194,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         return true
     }
 
-    private func requestWindows(_ kind: ScreenRequest, question: String? = nil) {
+    private func requestWindows(_ kind: ScreenRequest, question: String? = nil, preview: UInt64 = 0, phrase: String = "") {
         guard !panel.busy, listing == nil else { return }
         if kind == .editorView || kind == .none { voice.stop() }
         if !panel.isVisible { panel.show() }
@@ -1108,7 +1202,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         listing = kind
         questionAfterPick = question
         panel.status = "Ищу окна…"
-        session.listWindows()
+        session.listWindows(preview: preview, phrase: phrase, scope: scope)
     }
 
     private func handleWindows(_ windows: [PanelWindow]) {
@@ -1193,7 +1287,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         item("Вызов панели…    \(shortcuts.label)", "hotkey", enabled: !panel.busy, in: personal)
         personal.addItem(.separator())
         for (title, values) in [("Фон ответов", ReplyTheme.Paper.allCases.map { ($0.title, "paper-" + $0.rawValue, $0 == panel.replyTheme.paper) }),
-                                ("Текст ответов", ReplyTheme.Ink.allCases.map { ($0.title, "ink-" + $0.rawValue, $0 == panel.replyTheme.ink) })] {
+                                ("Текст ответов", ReplyTheme.Ink.allCases.map { ($0.title, "ink-" + $0.rawValue, $0 == panel.replyTheme.ink) }),
+                                ("Размер текста ответов", ReplyTheme.Size.allCases.map { ($0.rawValue, "size-" + $0.rawValue, $0 == panel.replyTheme.size) }),
+                                ("Расположение ответов", CaptionPosition.allCases.filter { !$0.followsPlayer }.map { ($0.rawValue, "replyAt-" + $0.rawValue, $0 == panel.replyPlacement.position) })] {
             let row = NSMenuItem(title: title, action: nil, keyEquivalent: "")
             let colors = NSMenu()
             colors.autoenablesItems = false
@@ -1319,8 +1415,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
 
     private func setTheme(_ change: ReplyTheme.Change) {
         panel.replyTheme.apply(change)
+        overlay.avoidPanels()
         settings.set(panel.replyTheme.paper.rawValue, forKey: "replyPaper")
         settings.set(panel.replyTheme.ink.rawValue, forKey: "replyInk")
+        settings.set(panel.replyTheme.size.rawValue, forKey: "replySize")
         if panel.isVisible && !panel.busy && panel.feedback == nil {
             panel.display("Так будет выглядеть ответ. **Выделение** и `код` сохраняются.", kind: .answer("sample"))
         }
@@ -1389,6 +1487,16 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         }
         if id.hasPrefix("ink-"), let value = ReplyTheme.Ink(rawValue: String(id.dropFirst(4))) {
             setTheme(.ink(value))
+            return
+        }
+        if id.hasPrefix("size-"), let value = ReplyTheme.Size(rawValue: String(id.dropFirst(5))) {
+            setTheme(.size(value))
+            return
+        }
+        if id.hasPrefix("replyAt-"), let value = CaptionPosition(rawValue: String(id.dropFirst(8))) {
+            panel.replyPlacement.choose(value)
+            panel.placeFeedback()
+            overlay.avoidPanels()
             return
         }
         switch id {
@@ -1469,23 +1577,31 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             watchPermissions()
         case "guide", "assist", "reset":
             if (id == "guide" && guide) || (id == "assist" && !guide) { return }
+            let keepAudio = id != "reset" && panel.playback == .listening && panel.live == .running &&
+                panel.isVisible && sharedDisplays == displays
+            if keepAudio { voice.pauseForPlaybackConsent() }
+            defer { if keepAudio && panel.live != .starting { voice.finishPlaybackConsent() } }
             if id == "assist" && guide {
-                voice.stop()
+                if !keepAudio { voice.stop() }
                 guard let config = Session.config else {
                     panel.show()
                     warning("Не найден локальный конфиг assist. Откройте раздел Live в README.")
                     return
                 }
-                let sound = panel.playback == .off ? "" : "Панель перестанет слушать звук компьютера.\n\n"
-                guard approve("Разрешить управление Mac?", sound + "Будут действовать список приложений, лимиты и правила подтверждения из \(config). Если подтверждения выключены, действия могут выполняться сразу. Дважды нажмите Esc для остановки.", action: "Разрешить") else { return }
-                stopPlayback()
+                let sound = panel.playback == .off ? "" : "Звук компьютера останется включённым. Команды для Mac не получают расшифровку. Вопрос о речи обрабатывается в отдельном диалоге без управления.\n\n"
+                let microphone = voice.requested ? "Командный микрофон продолжит работу. Через колонки речь из видео может попасть в команды.\n\n" : ""
+                guard approve("Разрешить управление Mac?", sound + microphone + "Будут действовать список приложений, лимиты и правила подтверждения из \(config). Если подтверждения выключены, действия могут выполняться сразу. Дважды нажмите Esc для остановки.", action: "Разрешить") else { return }
             }
             if id != "reset" {
                 guide = id == "guide"
                 if panel.isVisible && panel.live == .running && sharedDisplays == displays {
                     // Changing input policy replaces the helper. Keep the
                     // user's existing sharing scope and the red stop control.
-                    voice.stop()
+                    if !keepAudio { voice.stop() }
+                    cancelCheck()
+                    playbackUpdate?.invalidate()
+                    playbackUpdate = nil
+                    panel.releaseFocus()
                     session.close()
                     connected = false
                     panel.guide = guide

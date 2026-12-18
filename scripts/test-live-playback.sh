@@ -23,7 +23,7 @@ say -v Milena -o "$samples/check.aiff" 'Это правда'
 say -v Milena -o "$samples/quiet.aiff" 'Скрой текст'
 say -v Samantha -o "$samples/en-continuous.aiff" 'The weather is beautiful today and we can walk in the park and see the birds flying over the water. We need to update the code before we can release the new version of the application.'
 swiftc -O -module-cache-path "$modules" -target "$(uname -m)-apple-macosx13.0" \
-    macos/LivePreferences.swift macos/Shortcuts.swift macos/Panel.swift macos/ReplyCard.swift macos/ReplyMarkdown.swift macos/Overlay.swift macos/CaptionCard.swift macos/SubtitleStrip.swift macos/TextPlacement.swift macos/LiveTranslation.swift \
-    macos/OfflineSpeech.swift macos/Voice.swift macos/Playback.swift macos/ComputerAudio.swift macos/VideoSpeech.swift macos/Session.swift \
+    macos/LivePreferences.swift macos/Shortcuts.swift macos/Panel.swift macos/ReplyCard.swift macos/ReplyMarkdown.swift macos/HintLayout.swift macos/Overlay.swift macos/CaptionCard.swift macos/SubtitleStrip.swift macos/TextPlacement.swift macos/LiveTranslation.swift \
+    macos/OfflineSpeech.swift macos/Voice.swift macos/PlaybackEcho.swift macos/Playback.swift macos/ComputerAudio.swift macos/VideoSpeech.swift macos/Session.swift \
     macos/Media.swift macos/MediaNotes.swift macos/Tests/Playback/main.swift -o "$work/vision-playback-test"
 "$work/vision-playback-test" "$app/Contents" "$samples"

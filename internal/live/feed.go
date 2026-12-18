@@ -107,37 +107,72 @@ func (d *Desktop) afterFocus(ctx context.Context, raw json.RawMessage, speed str
 // The timeout image option controls which pixels to return, not how long
 // to wait. Keep explicit deadlines and all readiness checks intact.
 func rapidChangeWait(args map[string]json.RawMessage) bool {
+	if !defaultVisualWait(args) {
+		return false
+	}
+	switch string(args["wait_for"]) {
+	case "", `"change"`, `""`:
+	default:
+		return false
+	}
+	var settle int
+	if v := args["settle_ms"]; v != nil && json.Unmarshal(v, &settle) != nil {
+		return false
+	}
+	return settle == 0 || (settle >= 100 && settle <= 350)
+}
+
+func defaultVisualWait(args map[string]json.RawMessage) bool {
 	for _, k := range []string{"ready_when", "expect", "watch_region"} {
-		if _, explicit := args[k]; explicit {
+		if args[k] != nil {
 			return false
 		}
 	}
-	if wait, ok := args["wait_for"]; ok && string(wait) != `"change"` {
-		return false
-	}
-	if ms, ok := args["wait_ms"]; ok && string(ms) != "0" {
-		return false
-	}
-	settle := string(args["settle_ms"])
-	return settle == "" || settle == "0" || settle == "100"
+	return args["wait_ms"] == nil || string(args["wait_ms"]) == "0"
 }
 
 // Only an ordinary, standalone Live action can use the shorter wait. Local
 // sequences must still see a stable transition before posting another batch.
 func (d *Desktop) panelTool(ctx context.Context, name string, raw json.RawMessage, call panelCall) toolReply {
-	if name != "desktop_act" || !call.quick || call.speed != "rapid" || (call.scope != "" && call.scope != "desktop") {
+	if name != "desktop_act" || !call.quick || (call.speed != "rapid" && call.speed != "fast") {
 		return d.scopeTool(ctx, name, raw, call)
 	}
 	var args map[string]json.RawMessage
 	if len(raw) > 131072 || json.Unmarshal(raw, &args) != nil || args == nil {
 		return d.scopeTool(ctx, name, raw, call)
 	}
-	if !rapidChangeWait(args) {
+	// Nullable optional arguments from CLI versions with strict schemas
+	// have the same meaning as omission. Never drop a real predicate.
+	for _, k := range []string{"ready_when", "expect", "watch_region", "wait_for", "wait_ms", "settle_ms", "image_on_timeout"} {
+		if string(args[k]) == "null" || ((k == "settle_ms" || k == "wait_ms") && string(args[k]) == "0") {
+			delete(args, k)
+		}
+	}
+	ordinary := rapidChangeWait(args)
+	if !ordinary && !(defaultVisualWait(args) && string(args["wait_for"]) == `"response"`) {
 		return d.scopeTool(ctx, name, raw, call)
 	}
-	args["wait_ms"], _ = json.Marshal(min(380, max(100, d.svc.Config.TimeoutMS-500)))
-	if string(args["settle_ms"]) == "0" {
-		delete(args, "settle_ms")
+	if ordinary {
+		settle := 100
+		if call.speed == "fast" {
+			settle = 200
+		}
+		if ms := args["settle_ms"]; ms != nil {
+			_ = json.Unmarshal(ms, &settle)
+		}
+		// Respect the requested stability time, plus an allowance for
+		// application rendering and the panel's capture cadence.
+		budget := settle + 280
+		if call.speed == "fast" {
+			budget += 300
+		}
+		args["wait_ms"], _ = json.Marshal(min(budget, max(100, d.svc.Config.TimeoutMS-500)))
+		if call.speed == "rapid" && args["image_on_timeout"] == nil {
+			var id string
+			if json.Unmarshal(args["view_id"], &id) == nil && id != "" {
+				defer d.svc.BeginLiveEditReview(id)()
+			}
+		}
 	}
 	request, err := json.Marshal(args)
 	if err != nil {
@@ -155,13 +190,18 @@ func (d *Desktop) panelTool(ctx context.Context, name string, raw json.RawMessag
 	var steps []json.RawMessage
 	value, _ := r.Items[0]["text"].(string)
 	if json.Unmarshal([]byte(value), &meta) != nil || json.Unmarshal(args["steps"], &steps) != nil ||
-		meta.Window == "" || meta.Completed == 0 || meta.Completed != len(steps) ||
-		!meta.Interaction.Posted || !meta.Interaction.TimedOut || meta.Interaction.MayHaveChanged ||
-		meta.Interaction.Stage != "waiting_own_change" {
+		meta.Window == "" || (call.scope != "" && call.scope != "desktop" && call.scope != meta.Window) ||
+		meta.Completed == 0 || meta.Completed != len(steps) || !meta.Interaction.Posted || meta.Interaction.MayHaveChanged {
 		return r
 	}
-	// A timeout consumes the original view. Make one independent, pinned
-	// observation, never replay the input or turn the timeout into success.
+	a := meta.Interaction
+	small := ordinary && a.NeedsReview && a.Stage == "review_small_edit"
+	timedOut := a.TimedOut && (a.Stage == "waiting_own_change" || (!ordinary && a.Stage == "waiting_subsequent_change"))
+	if !small && !timedOut {
+		return r
+	}
+	// The original view was consumed. Make one independent, pinned
+	// observation. Never replay input or claim an unverified outcome.
 	status := d.svc.Observer.Status()
 	if status.State != "running" || status.WatchWindowID != meta.Window ||
 		status.WatchRegion == nil || *status.WatchRegion != status.CaptureBounds {
@@ -181,7 +221,11 @@ func (d *Desktop) panelTool(ctx context.Context, name string, raw json.RawMessag
 	view := fresh.initialImage()
 	if len(view) == 2 && d.svc.LiveRefreshWindow(check, *previous) == meta.Window && check.Err() == nil {
 		r.imageKey = fresh.imageKey
-		r.Items = append(r.Items, object{"type": "inputText", "text": "Only the visual change detector timed out. Do not retry input. A separate desktop_observe was just completed. Inspect this NEW image now. If the result is visible, use it immediately. " + view[0]["text"].(string)},
+		reason := "The visual change detector timed out."
+		if small {
+			reason = "A small edit was detected locally. The outcome is unverified."
+		}
+		r.Items = append(r.Items, object{"type": "inputText", "text": reason + " Do not retry input. A separate desktop_observe was just completed. Inspect this NEW image now. If the result is visible, use it immediately. " + view[0]["text"].(string)},
 			object{"type": "inputImage", "imageUrl": view[1]["url"]})
 	}
 	return r

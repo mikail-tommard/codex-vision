@@ -9,6 +9,7 @@ final class ComputerAudio {
     private(set) var state: State = .off { didSet { onState(state) } }
     private var generation = 0
     private var source: ComputerAudioSource?
+    var echoReference: PlaybackEcho? { state == .listening ? source?.echo : nil }
     private var timeout: Timer?
     private var expiry: Timer?
     private var history: PlaybackTranscript?
@@ -116,6 +117,7 @@ final class ComputerAudio {
 }
 
 private final class ComputerAudioSource: NSObject, SCStreamDelegate, SCStreamOutput {
+    let echo = PlaybackEcho()
     private var decoder: VideoDecoder?
     private var stream: SCStream?
     private let capture = DispatchQueue(label: "vision.playback.capture", qos: .userInitiated)
@@ -198,6 +200,7 @@ private final class ComputerAudioSource: NSObject, SCStreamDelegate, SCStreamOut
     }
 
     func stop() {
+        echo.close()
         lock.lock()
         stopped = true
         lock.unlock()
@@ -276,6 +279,7 @@ private final class ComputerAudioSource: NSObject, SCStreamDelegate, SCStreamOut
             lock.unlock()
             return
         }
+        echo.append(pcm, now: lastBuffer)
         enqueue(pcm, level: level, count: count)
     }
 

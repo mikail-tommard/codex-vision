@@ -1,10 +1,12 @@
 package live
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"image"
 	"image/draw"
+	"log/slog"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -20,7 +22,15 @@ type textEditor struct {
 	cardEditor
 	bounds  platform.Rect
 	edit    image.Rectangle
+	point   *platform.Point
 	renamed atomic.Bool
+}
+
+func (e *textEditor) InsertionPoint(context.Context, platform.Window) (platform.Point, bool) {
+	if e.point == nil {
+		return platform.Point{}, false
+	}
+	return *e.point, true
 }
 
 func (e *textEditor) Active(ctx context.Context) (platform.Window, error) {
@@ -49,11 +59,11 @@ func (e *textEditor) CursorPosition(ctx context.Context) (platform.Point, error)
 	return platform.Point{X: 400, Y: 200}, ctx.Err()
 }
 
-func setupTextEditor(t *testing.T, size, divisor int) (*Desktop, *textEditor, string) {
+func setupTextEditor(t *testing.T, size, divisor int, grants ...string) (*Desktop, *textEditor, string) {
 	t.Helper()
 	base, _ := testDesktop(t, true)
 	cfg := base.svc.Config
-	cfg.Allow = []string{"keyboard_type"}
+	cfg.Allow = append([]string{"keyboard_type"}, grants...)
 	// Round up the far edge so the last sampled pixel stays inside the edit.
 	side := (size + divisor - 1) / divisor
 	e := &textEditor{
@@ -155,6 +165,150 @@ func TestPanelTimeoutGuards(t *testing.T) {
 			}
 			if r.hasImage() || len(e.Actions) != 1 || r.Success != (mode != "focus" && mode != "cancel") {
 				t.Fatal("unsafe or unexpected outcome", r.Success, len(e.Actions))
+			}
+		})
+	}
+}
+
+func TestSmallEditReview(t *testing.T) {
+	for _, mode := range []string{"near", "settle", "far", "no_change", "explicit", "optout", "switched", "document", "missing"} {
+		t.Run(mode, func(t *testing.T) {
+			size := 15
+			if mode == "no_change" {
+				size = 0
+			}
+			d, e, view := setupTextEditor(t, size, editFrameDivisor)
+			e.point = &platform.Point{X: e.edit.Min.X, Y: e.edit.Min.Y}
+			args := object{"view_id": view, "steps": []object{{"action": "type", "text": "Я"}}}
+			switch mode {
+			case "far":
+				e.point.X += 68
+			case "missing":
+				e.point = nil
+			case "settle":
+				args["settle_ms"], args["wait_for"], args["expect"] = 200, nil, nil
+			case "explicit":
+				args["wait_ms"] = 380
+			case "optout":
+				args["image_on_timeout"] = false
+			}
+			out := make(chan toolReply, 1)
+			start := time.Now()
+			go func() {
+				out <- d.panelTool(t.Context(), "desktop_act", raw(args), panelCall{speed: "rapid", quick: true})
+			}()
+			next(t, e.posted)
+			e.switched.Store(mode == "switched")
+			e.renamed.Store(mode == "document")
+			r := next(t, out)
+			t.Logf("%s input to panel %v", mode, time.Since(start).Round(time.Millisecond))
+			if len(e.Actions) != 1 {
+				t.Fatal("input repeated")
+			}
+			if mode == "switched" || mode == "document" {
+				if r.hasImage() {
+					t.Fatal("included wrong document")
+				}
+				return
+			}
+			var meta struct {
+				Interaction observation.ActionWaitResult `json:"interaction"`
+				View        json.RawMessage              `json:"view"`
+			}
+			if !r.Success || json.Unmarshal([]byte(r.Items[0]["text"].(string)), &meta) != nil {
+				t.Fatal("bad edit")
+			}
+			a := meta.Interaction
+			want := mode == "near" || mode == "settle"
+			if !a.Posted || a.RetryAction || a.ResponseVerified || a.OwnChangeObserved || a.TimedOut == want ||
+				a.NeedsReview != want || (a.Stage == "review_small_edit") != want || meta.View != nil {
+				t.Fatal(a)
+			}
+			if mode == "explicit" || mode == "optout" {
+				if r.hasImage() {
+					t.Fatal("ignored explicit wait or image policy")
+				}
+				return
+			}
+			if len(r.Items) != 3 || !r.hasImage() || !strings.Contains(r.Items[1]["text"].(string), "view_id=") ||
+				strings.Contains(r.Items[1]["text"].(string), view) {
+				t.Fatal("missing independent image")
+			}
+		})
+	}
+}
+
+func TestEditReviewStaysInSelectedWindow(t *testing.T) {
+	d, e, view := setupTextEditor(t, 15, editFrameDivisor)
+	e.point = &platform.Point{X: e.edit.Min.X, Y: e.edit.Min.Y}
+	args := raw(object{"view_id": view, "steps": []object{{"action": "type", "text": "А"}}})
+	call := panelCall{scope: "foreign", speed: "rapid", quick: true}
+	if r := d.panelTool(t.Context(), "desktop_act", args, call); r.Success || r.hasImage() || len(e.Actions) != 0 {
+		t.Fatal("foreign view allowed")
+	}
+	call.scope = "mock-window"
+	r := d.panelTool(t.Context(), "desktop_act", args, call)
+	if !r.Success || !r.hasImage() || len(e.Actions) != 1 || !strings.Contains(r.Items[0]["text"].(string), "review_small_edit") {
+		t.Fatal("missed pinned view", r.Items[0]["text"])
+	}
+}
+
+func TestPanelEditWaitModesAndDiagnostics(t *testing.T) {
+	for _, tt := range []struct {
+		name, speed, mode string
+		budget, settle    int
+	}{
+		{"clickThenType", "rapid", "change", 380, 100},
+		{"customSettle", "rapid", "change", 480, 200},
+		{"normal", "fast", "change", 780, 200},
+		{"explicit", "rapid", "change", 570, 100},
+		{"response", "rapid", "response", 3500, 100},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			size := 140
+			if tt.name == "clickThenType" {
+				size = 15
+			}
+			d, e, view := setupTextEditor(t, size, editFrameDivisor, "mouse_click")
+			var logs bytes.Buffer
+			d.svc.Log = slog.New(slog.NewJSONHandler(&logs, nil))
+			steps := []object{{"action": "type", "text": "privateFixtureWords"}}
+			args := object{"view_id": view}
+			switch tt.name {
+			case "clickThenType":
+				steps = append([]object{{"action": "click", "x": e.edit.Min.X, "y": e.edit.Min.Y}}, steps...)
+			case "customSettle":
+				args["settle_ms"] = 200
+				args["expect"], args["image_on_timeout"], args["watch_region"] = nil, nil, nil
+			case "explicit":
+				args["wait_ms"] = 570
+			case "response":
+				args["wait_for"] = "response"
+			}
+			args["steps"] = steps
+			r := d.panelTool(t.Context(), "desktop_act", raw(args), panelCall{speed: tt.speed, quick: true})
+			if !r.Success || len(e.Actions) != len(steps) || !r.hasImage() {
+				t.Fatal("wrong outcome", len(e.Actions), r.Items[0]["text"])
+			}
+			if strings.Contains(logs.String(), "privateFixtureWords") || strings.Contains(logs.String(), view) {
+				t.Fatal("private text or view in timing diagnostics")
+			}
+			var record struct {
+				Tool   string `json:"tool"`
+				Mode   string `json:"wait_mode"`
+				Budget int    `json:"wait_budget_ms"`
+				Settle int    `json:"settle_ms"`
+				Stage  string `json:"stage"`
+			}
+			if err := json.NewDecoder(&logs).Decode(&record); err != nil || record.Tool != "desktop_act" ||
+				record.Mode != tt.mode || record.Budget != tt.budget || record.Settle != tt.settle {
+				t.Fatal(err, record)
+			}
+			if tt.name == "clickThenType" && record.Stage != "review_small_edit" {
+				t.Fatal("missed click followed by typing", record)
+			}
+			if tt.name == "response" && record.Stage != "waiting_subsequent_change" {
+				t.Fatal("treated a single change as a response", record)
 			}
 		})
 	}

@@ -41,8 +41,8 @@ type LiveStream struct {
 	closed   atomic.Bool
 }
 
-// RecheckPanelFocus is called once at the start of a new human request, only
-// after repeated focus failures. Never change focus or clear a mismatched guard.
+// Check on a new human request, and once more if the first tool still
+// finds the guard latched. Never activate a window or accept a mismatch.
 func (s *Service) RecheckPanelFocus(ctx context.Context) {
 	if !s.ForegroundCapture || !s.recovery.status().Required {
 		return
@@ -50,7 +50,7 @@ func (s *Service) RecheckPanelFocus(ctx context.Context) {
 	var current platform.Window
 	err := s.panelRead(ctx, func(ctx context.Context) error {
 		var err error
-		current, err = s.Desktop.Active(ctx)
+		current, err = s.observationForeground(ctx)
 		return err
 	})
 	if err == nil && current.Bounds.Valid() && current.Process != "" {

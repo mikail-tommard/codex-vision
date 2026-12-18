@@ -16,6 +16,10 @@ func TestRapidChangeWaitPreservesDeadlinesAndChecks(t *testing.T) {
 		{object{}, true},
 		{object{"wait_for": "change", "wait_ms": 0, "settle_ms": 0}, true},
 		{object{"settle_ms": 100, "image_on_timeout": true}, true},
+		{object{"settle_ms": 200}, true},
+		{object{"settle_ms": 350}, true},
+		{object{"settle_ms": 50}, false},
+		{object{"settle_ms": "200"}, false},
 		{object{"image_on_timeout": false}, true},
 		{object{"wait_for": "response"}, false},
 		{object{"ready_when": object{}}, false},
@@ -31,6 +35,33 @@ func TestRapidChangeWaitPreservesDeadlinesAndChecks(t *testing.T) {
 	}
 }
 
+func TestLiveDesktopSchemaUsesHostTimingDefaults(t *testing.T) {
+	d, _ := testDesktop(t, true)
+	for _, tool := range d.tools {
+		if tool["name"] != "desktop_act" {
+			continue
+		}
+		var definition struct {
+			Properties map[string]json.RawMessage `json:"properties"`
+		}
+		if json.Unmarshal(raw(tool["inputSchema"]), &definition) != nil {
+			t.Fatal("missing schema")
+		}
+		for _, k := range []string{"settle_ms", "motion", "refocus"} {
+			if definition.Properties[k] != nil {
+				t.Fatal("unexpected host setting", k)
+			}
+		}
+		for _, k := range []string{"wait_ms", "wait_for", "ready_when", "expect", "steps", "view_id"} {
+			if definition.Properties[k] == nil {
+				t.Fatal("removed action control", k)
+			}
+		}
+		return
+	}
+	t.Fatal("desktop_act missing")
+}
+
 func TestRapidWaitKeepsExplicitAndVerifiedActions(t *testing.T) {
 	for _, tt := range []struct {
 		args         object
@@ -41,6 +72,8 @@ func TestRapidWaitKeepsExplicitAndVerifiedActions(t *testing.T) {
 		{object{"wait_for": "response"}, "rapid", 3500, 100},
 		{object{"ready_when": object{}}, "rapid", 3500, 100},
 		{object{"expect": object{}}, "rapid", 3500, 100},
+		{object{"expect": object{}, "settle_ms": float64(0), "wait_ms": nil}, "rapid", 3500, 100},
+		{object{"wait_for": "response", "wait_ms": 0, "settle_ms": nil}, "rapid", 3500, 100},
 		{object{"wait_ms": 4000, "settle_ms": 500}, "rapid", 4000, 500},
 		{object{}, "fast", 3500, 200},
 		{object{}, "smooth", 3500, 350},

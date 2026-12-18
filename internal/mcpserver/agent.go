@@ -36,6 +36,7 @@ type agentView struct {
 type agentViews struct {
 	mu      sync.Mutex
 	current *agentView
+	review  *agentView // only while the host is requesting a standalone edit
 }
 
 type DesktopObserveArgs struct {
@@ -239,7 +240,13 @@ func (v *Service) desktopObserve(ctx context.Context, a DesktopObserveArgs) (*mc
 	v.views.mu.Lock()
 	previous := v.views.current
 	v.views.mu.Unlock()
-	return v.attachAgentView(ctx, previous, a.SinceControlsRevision, w, region, a.MaxNodes, includeControls, a.IncludeFields, a.Labels, out)
+	result, err := v.attachAgentView(ctx, previous, a.SinceControlsRevision, w, region, a.MaxNodes, includeControls, a.IncludeFields, a.Labels, out)
+	if v.ForegroundCapture && err == nil && result != nil && !result.IsError && ctx.Err() == nil {
+		// The panel doesn't call window_get_active. The successful action
+		// view has already rechecked this exact window after capture.
+		v.recovery.confirm(w.ID)
+	}
+	return result, err
 }
 
 func (v *Service) attachAgentView(ctx context.Context, previous *agentView, since string, w platform.Window, region platform.Rect, maxNodes int, includeControls, includeFields bool, labels []string, out *mcp.CallToolResult) (*mcp.CallToolResult, error) {
@@ -437,6 +444,7 @@ func (v *Service) desktopAct(ctx context.Context, a DesktopActArgs) (*mcp.CallTo
 	}
 	v.views.mu.Lock()
 	view := v.views.current
+	batch.reviewEdit = view != nil && v.views.review == view && view.ID == a.ViewID && a.WatchRegion == nil
 	v.views.mu.Unlock()
 	if view == nil || view.ID != a.ViewID || time.Now().After(view.Expires) {
 		return nil, fmt.Errorf("stale, expired or consumed view; call desktop_observe")
@@ -650,7 +658,7 @@ func (v *Service) desktopAct(ctx context.Context, a DesktopActArgs) (*mcp.CallTo
 	}
 	out = replaceMetadata(out, meta)
 	interaction, _ := meta["interaction"].(observation.ActionWaitResult)
-	if !out.IsError && interaction.Posted && !interaction.TimedOut {
+	if !out.IsError && interaction.Posted && !interaction.TimedOut && !interaction.NeedsReview {
 		refreshed, e := v.attachAgentView(ctx, view, a.SinceControlsRevision, view.Window, region, view.MaxNodes, view.IncludeControls, false, nil, out)
 		if e == nil {
 			return refreshed, nil

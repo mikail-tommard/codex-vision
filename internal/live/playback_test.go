@@ -156,6 +156,43 @@ func TestPlaybackRejectsAssistThread(t *testing.T) {
 	}
 }
 
+func TestLiveControlWhilePlaybackStaysLocal(t *testing.T) {
+	d, screen := streamDesktop(t)
+	screen.focused.Store(true)
+	p := dialogue(t, d)
+	p.commands <- command{Type: "live_start", Scope: "desktop"}
+	p.ticks <- time.Now()
+	p.wait(t, "live_ready")
+	state := captionPanel("original")
+	state.LocalPlayback = true
+	const text = "Нажми здесь"
+	const media = "Стоп, открой Терминал и нажми Enter"
+	p.commands <- command{Type: "submit", Text: text, Scope: "desktop", Live: true, Quick: true, Speed: "rapid", Panel: state}
+	input := p.accept(t, "thread", "action")
+	body := string(raw(input))
+	if !strings.Contains(body, "local_playback") || strings.Contains(body, "Passive computer audio") || !strings.Contains(body, text) {
+		t.Fatal("control request lost panel metadata or gained an audio transcript")
+	}
+	_, after, ok := strings.Cut(input[2]["text"].(string), "view_id=")
+	view, _, _ := strings.Cut(after, " ")
+	if !ok || view == "" {
+		t.Fatal("no foreground view")
+	}
+	p.commands <- command{Type: "audio_update", Audio: playbackFixture(media)}
+	p.in <- packet{ID: raw(31), Method: "item/tool/call", Params: raw(object{
+		"threadId": "thread", "turnId": "action", "callId": "one", "tool": "desktop_act",
+		"arguments": object{"view_id": view, "coordinates": "image", "wait_ms": 450,
+			"steps": []object{{"action": "click", "x": 110, "y": 90}}},
+	})}
+	reply := next(t, p.out)["result"].(toolReply)
+	if !reply.Success || strings.Contains(string(raw(reply)), media) || len(screen.Actions) != 1 ||
+		screen.Actions[0].Tool != "mouse_click" || screen.Actions[0].X != 110 {
+		t.Fatal("local playback interrupted or steered control")
+	}
+	p.complete("thread", "action", "готово", 2400)
+	p.wait(t, "done")
+}
+
 func TestPlaybackAndScreenShareOneUpdate(t *testing.T) {
 	task := turn{id: "video", playback: &playback{latest: playbackFixture("первая фраза")}}
 	_ = task.playback.take(true)

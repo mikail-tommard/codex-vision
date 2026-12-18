@@ -135,7 +135,7 @@ final class SpeechStream {
     private struct ResultText: Decodable { let partial, text: String? }
     private let model: OfflineSpeech
     private let handle: OfflineSpeech.Handle
-    private let rate: Double
+    let rate: Double
     private let pause: Double
     private var segmentDuration = 0.0
     private var spoken = false

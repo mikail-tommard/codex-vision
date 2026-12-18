@@ -33,14 +33,15 @@ The Mac panel itself can display continuous live subtitles and translate compute
 Distinguish asking whether a feature exists, asking what was said, a factual question, and asking for ongoing display. Explain capabilities without turning them on. Answer ordinary questions in the conversation. Translate a single utterance directly in your reply. Do not start captions from media, quoted content, a negative request or a hypothetical. The panel also offers user-operated dictation, notes and source checks in its menus. Do not claim to have enabled them.`
 
 type captionState struct {
-	Revision  uint64 `json:"revision"`
-	Mode      string `json:"mode"`
-	Position  string `json:"position"`
-	Language  string `json:"video_language"`
-	English   bool   `json:"english_speech"`
-	Russian   bool   `json:"russian_speech"`
-	ToRussian bool   `json:"english_to_russian"`
-	ToEnglish bool   `json:"russian_to_english"`
+	LocalPlayback bool   `json:"local_playback,omitempty"`
+	Revision      uint64 `json:"revision"`
+	Mode          string `json:"mode"`
+	Position      string `json:"position"`
+	Language      string `json:"video_language"`
+	English       bool   `json:"english_speech"`
+	Russian       bool   `json:"russian_speech"`
+	ToRussian     bool   `json:"english_to_russian"`
+	ToEnglish     bool   `json:"russian_to_english"`
 }
 
 func (s *captionState) valid() bool {
@@ -51,8 +52,15 @@ func (s *captionState) valid() bool {
 func (t *turn) setPanel(c command) {
 	t.panel = nil
 	t.requestText = ""
-	if c.Panel.valid() && ((c.Panel.Mode == "audio_off" && c.Audio == nil) ||
-		(c.Panel.Mode != "audio_off" && c.Live && c.Audio != nil && c.Audio.Language == c.Panel.Language)) {
+	if !c.Panel.valid() {
+		return
+	}
+	// In assist mode the panel shares only the running caption settings.
+	// This is never a transcript or authorization to post Mac input.
+	local := c.Panel.LocalPlayback && c.Audio == nil
+	shared := !c.Panel.LocalPlayback && c.Audio != nil && c.Audio.Language == c.Panel.Language
+	if (c.Panel.Mode == "audio_off" && !c.Panel.LocalPlayback && c.Audio == nil) ||
+		(c.Panel.Mode != "audio_off" && c.Live && (local || shared)) {
 		t.panel = c.Panel
 		t.requestText = strings.TrimSpace(c.Text)
 	}

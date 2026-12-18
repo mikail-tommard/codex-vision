@@ -110,6 +110,7 @@ enum SpokenPanelCommands {
 // The main thread can invalidate queued audio without waiting for Vosk.
 // Loading and processing run exclusively on the serial decoder queue.
 final class MicrophoneDecoder {
+    var playbackEcho: PlaybackEcho?
     private let lock = NSLock()
     private var current: Int?
     private var local: (language: String, model: OfflineSpeech)?
@@ -163,8 +164,13 @@ final class MicrophoneDecoder {
     }
 
     func process(_ token: Int, stream: SpeechStream, pcm: [Int16], level: CGFloat,
-                 dictating: Bool) throws -> SpeechStream.Update? {
+                 dictating: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) throws -> SpeechStream.Update? {
         guard accepts(token) else { return nil }
+        if !dictating, playbackEcho?.matches(pcm, rate: stream.rate, now: now) == true {
+            // Preserve silence duration so the speaker cannot hold a real
+            // command open after the user finishes talking.
+            return try stream.process([Int16](repeating: 0, count: pcm.count), level: 0, command: true)
+        }
         return try stream.process(pcm, level: level, segmentLimit: dictating ? 12 : .infinity,
                                   command: !dictating)
     }
@@ -255,12 +261,21 @@ final class Voice {
     private let engine = AVAudioEngine()
     private let decodeQueue = DispatchQueue(label: "vision.voice.offline", qos: .userInitiated)
     private let decoder = MicrophoneDecoder()
+    // Install and remove the reference in order with queued mic buffers.
+    var playbackEcho: PlaybackEcho? {
+        didSet {
+            oldValue?.listen(false)
+            playbackEcho?.listen(listening && !dictating)
+            decodeQueue.async { [decoder, reference = playbackEcho] in decoder.playbackEcho = reference }
+        }
+    }
     private var lastOfflineRate: Double?
     private var recognition: SFSpeechRecognitionTask?
     private var audio: SFSpeechAudioBufferRecognitionRequest?
     private var recognizer: SFSpeechRecognizer?
     private var installed = false
     private var generation = 0
+    private var playbackPause: Int?
     private var silence: Timer?
     private var idle: Timer?
     private var phrase = ""
@@ -293,6 +308,7 @@ final class Voice {
         // Keep the tap running when switching from a spoken command. Do
         // not lose the words immediately after the command or send them on.
         dictating = true
+        playbackEcho?.listen(false)
         decodeQueue.async { [weak self] in self?.splitDictation = true }
         if !requested { start() }
     }
@@ -334,6 +350,25 @@ final class Voice {
 
     func enteredLive() {
         if activation == .waiting && listening { resetIdle(generation) }
+    }
+
+    // Nothing heard while a native consent prompt is open may become a
+    // command. Retain the current local microphone choice through the prompt.
+    // Stop, hide, sleep and a new session all invalidate this token.
+    func pauseForPlaybackConsent() {
+        guard requested else { return }
+        guard listening, !dictating, OfflineSpeech.available(language) else { stop(); return }
+        endSegment()
+        listening = false
+        playbackPause = generation
+        onPreparing()
+    }
+
+    func finishPlaybackConsent() {
+        guard playbackPause == generation, requested, !listening else { return }
+        playbackPause = nil
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { stop(); return }
+        startOffline(generation)
     }
 
     private func receiveActivation(_ event: VoiceActivation.Event, token: Int) {
@@ -560,6 +595,7 @@ final class Voice {
             return
         }
         listening = true
+        playbackEcho?.listen(stream != nil && !dictating)
         if stream != nil { lastOfflineRate = format.sampleRate }
         onListening(true)
         resetIdle(token)
@@ -597,6 +633,7 @@ final class Voice {
     }
 
     private func endSegment() {
+        playbackEcho?.listen(false)
         generation += 1
         decoder.select(nil)
         idle?.invalidate()
@@ -618,6 +655,7 @@ final class Voice {
 
     func stop() {
         let warm = listening && lastOfflineRate != nil
+        playbackPause = nil
         activation = .disabled
         requested = false
         endSegment()

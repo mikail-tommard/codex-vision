@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -275,7 +276,7 @@ func (s *Session) checkControl(ctx context.Context, a platform.Action, w platfor
 	}
 	target, matches, selectors := a.ControlExpected, 0, 0
 	for _, c := range raw.Controls {
-		if c.Label == target.Label && (a.ControlLabelOnly || c.Role == target.Role) {
+		if (c.Label == target.Label || (a.ControlFoldLabel && strings.EqualFold(c.Label, target.Label))) && (a.ControlLabelOnly || c.Role == target.Role) {
 			selectors++
 		}
 		if platform.MatchControl(*target, c) {
